@@ -17,6 +17,8 @@ chmod +x app_gui.py     # once
 
 ## GUI
 
+![AppList GUI — Applications tab, sorted by Installed date (newest first)](screenshot.png)
+
 Two tabs:
 
 - **Applications** — user-visible apps from the XDG application
