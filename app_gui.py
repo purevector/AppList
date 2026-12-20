@@ -29,10 +29,15 @@ use ``flatpak history`` (first vs. last deploy). Snap, local, pacman
 and rpm entries fall back to a single file/transaction time shown
 for both dates.
 
-Note: GUI searching repopulates the list stores from Python instead of
-using Gtk.TreeModelFilter, because GTK 3's filter model is not
-Gtk.TreeSortable (column-header sorting would not work through it).
-With ~100 applications and ~2000 packages this is still instant.
+Note: GUI searching uses a Gtk.TreeModelFilter over each list store;
+typing only refilters the existing rows (~20ms for ~2000 packages,
+debounced per typing pause). Rebuilding the stores per keystroke
+cost ~0.2s each, which made the search box freeze while typing.
+The filter model is not Gtk.TreeSortable, so column-header clicks
+sort the child list store instead (the filter preserves child order)
+and the sort indicator is maintained manually. (Wrapping the filter
+in a Gtk.TreeModelSort was tried first, but that combination crashed
+intermittently on this GTK/PyGObject build.)
 
 The CLI needs only the standard library. The GUI additionally needs
 GTK 3 via PyGObject (``python3-gi``, pre-installed on Linux
@@ -719,9 +724,11 @@ def print_packages(entries: list[PackageEntry]) -> None:
 # Applications store columns
 (A_ICON, A_INSTALLED, A_INSTALLED_TS, A_UPDATED, A_UPDATED_TS,
  A_NAME, A_SOURCE, A_ID, A_PATH) = range(9)
+A_SEARCH = 9  # hidden: lowercased "name id" for the filter model
 # Packages store columns
 (P_INSTALLED, P_INSTALLED_TS, P_UPDATED, P_UPDATED_TS,
  P_NAME, P_VERSION, P_ARCH, P_SOURCE) = range(8)
+P_SEARCH = 8  # hidden: lowercased "name version" for the filter model
 
 PACKAGE_MANAGERS = {"apt": "APT", "dpkg": "APT", "pacman": "Pacman", "rpm": "RPM"}
 
@@ -1073,6 +1080,9 @@ class AppListWindow(_WindowBase):
         self._apps: list[AppEntry] = []
         self._packages: list[PackageEntry] = []
         self._icon_cache: dict[str, GdkPixbuf.Pixbuf | None] = {}
+        self._search_timeout_id = 0
+        self._query_holder = [""]
+        self._column_sort_info = []  # [(column, sort_col_id)] refs kept alive
 
         self._build_layout()
         self.reload()
@@ -1105,10 +1115,12 @@ class AppListWindow(_WindowBase):
         vbox.pack_start(self.notebook, True, True, 0)
         self.notebook.connect("switch-page", self._on_page_switched)
 
-        self.apps_tree, self.apps_store = self._make_apps_page()
+        self.apps_tree, self.apps_store, self.apps_filter = \
+            self._make_apps_page()
         self.notebook.append_page(self._wrap(self.apps_tree), Gtk.Label(label="Applications"))
 
-        self.pkgs_tree, self.pkgs_store = self._make_packages_page()
+        self.pkgs_tree, self.pkgs_store, self.pkgs_filter = \
+            self._make_packages_page()
         self.pkgs_page = self._wrap(self.pkgs_tree)
         self.notebook.append_page(self.pkgs_page, Gtk.Label(label="APT Packages"))
 
@@ -1147,15 +1159,26 @@ class AppListWindow(_WindowBase):
         scrolled.add(tree)
         return scrolled
 
-    @staticmethod
-    def _text_column(tree: Gtk.TreeView, title: str, text_col: int,
+    def _text_column(self, tree: Gtk.TreeView, title: str, text_col: int,
                      sort_col: int, expand: bool = False,
                      min_width: int = 0) -> Gtk.TreeViewColumn:
         column = Gtk.TreeViewColumn(title)
         renderer = Gtk.CellRendererText()
         column.pack_start(renderer, True)
         column.add_attribute(renderer, "text", text_col)
-        column.set_sort_column_id(sort_col)
+        # NOTE: do not call column.set_sort_column_id() -- the tree's
+        # filter model is not TreeSortable, and Gtk would emit criticals
+        # trying (and failing) to sort it on header clicks. Remember
+        # the sort column ourselves instead (keeping a reference to the
+        # column wrapper so identity lookups stay valid).
+        column._sort_col = sort_col
+        self._column_sort_info.append((column, sort_col))
+        column.connect("clicked", self._on_column_clicked)
+        # FIXED sizing + fixed-height mode (enabled at the end of the
+        # page builders): rows are uniform single-line text, and this
+        # lets Gtk process refilter row insert/delete in O(1) instead
+        # of measuring/scrolling over ~2000 rows per search pause.
+        column.set_sizing(Gtk.TreeViewColumnSizing.FIXED)
         column.set_expand(expand)
         column.set_resizable(True)
         if min_width:
@@ -1163,12 +1186,52 @@ class AppListWindow(_WindowBase):
         tree.append_column(column)
         return column
 
+    @staticmethod
+    def _mark_sort_column(tree, marked, order) -> None:
+        for col in tree.get_columns():
+            col.set_sort_indicator(col is marked)
+            if col is marked:
+                col.set_sort_order(order)
+
+    def _mark_sort_by_id(self, tree, sort_col_id, order) -> None:
+        for col in tree.get_columns():
+            marked = getattr(col, "_sort_col", None) == sort_col_id
+            col.set_sort_indicator(marked)
+            if marked:
+                col.set_sort_order(order)
+
+    def _on_column_clicked(self, column) -> None:
+        # The tree's model is a Gtk.TreeModelFilter (not TreeSortable),
+        # so sort the child ListStore ourselves; the filter preserves
+        # the child order, and the header indicator is set manually.
+        for tree, store in ((self.apps_tree, self.apps_store),
+                            (self.pkgs_tree, self.pkgs_store)):
+            if column in tree.get_columns():
+                break
+        sort_col = column._sort_col
+        cur_id, cur_order = store.get_sort_column_id()
+        if sort_col == cur_id and cur_order == Gtk.SortType.ASCENDING:
+            order = Gtk.SortType.DESCENDING
+        else:
+            order = Gtk.SortType.ASCENDING
+        store.set_sort_column_id(sort_col, order)
+        self._mark_sort_column(tree, column, order)
+        self._update_buttons()
+
     def _make_apps_page(self):
         store = Gtk.ListStore(GdkPixbuf.Pixbuf, str, int, str, int,
-                              str, str, str, str)
+                              str, str, str, str, str)
         store.set_sort_column_id(A_INSTALLED_TS, Gtk.SortType.DESCENDING)
+        apps_filter = Gtk.TreeModelFilter(child_model=store)
+        query_holder = self._query_holder
 
-        tree = Gtk.TreeView.new_with_model(store)
+        def app_visible(model, tree_iter, _data):
+            query = query_holder[0]
+            return not query or query in model[tree_iter][A_SEARCH]
+
+        apps_filter.set_visible_func(app_visible, None)
+
+        tree = Gtk.TreeView.new_with_model(apps_filter)
         tree.set_search_column(A_NAME)
 
         icon_col = Gtk.TreeViewColumn("")
@@ -1176,44 +1239,60 @@ class AppListWindow(_WindowBase):
         icon_col.pack_start(renderer, False)
         icon_col.add_attribute(renderer, "pixbuf", A_ICON)
         icon_col.set_fixed_width(40)
+        icon_col.set_sizing(Gtk.TreeViewColumnSizing.FIXED)
         tree.append_column(icon_col)
 
-        self._text_column(tree, "Installed", A_INSTALLED, A_INSTALLED_TS,
-                          min_width=120)
+        installed_col = self._text_column(
+            tree, "Installed", A_INSTALLED, A_INSTALLED_TS, min_width=120)
         self._text_column(tree, "Updated", A_UPDATED, A_UPDATED_TS,
                           min_width=115)
         self._text_column(tree, "Name", A_NAME, A_NAME, expand=True)
         self._text_column(tree, "Source", A_SOURCE, A_SOURCE, min_width=90)
         self._text_column(tree, "ID", A_ID, A_ID, expand=True)
+        self._mark_sort_column(tree, installed_col, Gtk.SortType.DESCENDING)
 
         tree.get_selection().connect("changed", lambda *_: self._update_buttons())
         tree.connect("row-activated", lambda *_: self.launch_selected_app())
-        return tree, store
+        tree.set_fixed_height_mode(True)  # after all columns inserted
+        return tree, store, apps_filter
 
     def _make_packages_page(self):
-        store = Gtk.ListStore(str, int, str, int, str, str, str, str)
+        store = Gtk.ListStore(str, int, str, int, str, str, str, str, str)
         store.set_sort_column_id(P_INSTALLED_TS, Gtk.SortType.DESCENDING)
+        pkgs_filter = Gtk.TreeModelFilter(child_model=store)
+        query_holder = self._query_holder
 
-        tree = Gtk.TreeView.new_with_model(store)
+        def pkg_visible(model, tree_iter, _data):
+            query = query_holder[0]
+            return not query or query in model[tree_iter][P_SEARCH]
+
+        pkgs_filter.set_visible_func(pkg_visible, None)
+
+        tree = Gtk.TreeView.new_with_model(pkgs_filter)
         tree.set_search_column(P_NAME)
 
-        self._text_column(tree, "Installed", P_INSTALLED, P_INSTALLED_TS,
-                          min_width=120)
+        installed_col = self._text_column(
+            tree, "Installed", P_INSTALLED, P_INSTALLED_TS, min_width=120)
         self._text_column(tree, "Updated", P_UPDATED, P_UPDATED_TS,
                           min_width=115)
         self._text_column(tree, "Package", P_NAME, P_NAME, expand=True)
         self._text_column(tree, "Version", P_VERSION, P_VERSION, expand=True)
         self._text_column(tree, "Architecture", P_ARCH, P_ARCH, min_width=100)
         self._text_column(tree, "Source", P_SOURCE, P_SOURCE, min_width=80)
+        self._mark_sort_column(tree, installed_col, Gtk.SortType.DESCENDING)
 
         tree.get_selection().connect("changed", lambda *_: self._update_buttons())
         tree.connect("row-activated", lambda *_: self._show_selected_details())
-        return tree, store
+        tree.set_fixed_height_mode(True)  # after all columns inserted
+        return tree, store, pkgs_filter
 
     # -- data -----------------------------------------------------------
 
     def reload(self) -> None:
         """(Re)collect everything, newest first, and apply the search."""
+        self._cancel_pending_search()
+        self._query = self.search_entry.get_text().strip().lower()
+        self._query_holder[0] = self._query
         self._apps = sort_entries(
             collect_apps(), oldest_first=False)
         self._packages = sort_entries(
@@ -1228,43 +1307,62 @@ class AppListWindow(_WindowBase):
         self._populate()
         self.apps_store.set_sort_column_id(A_INSTALLED_TS, Gtk.SortType.DESCENDING)
         self.pkgs_store.set_sort_column_id(P_INSTALLED_TS, Gtk.SortType.DESCENDING)
+        self._mark_sort_by_id(self.apps_tree, A_INSTALLED_TS,
+                              Gtk.SortType.DESCENDING)
+        self._mark_sort_by_id(self.pkgs_tree, P_INSTALLED_TS,
+                              Gtk.SortType.DESCENDING)
         self.status_label.set_text(
             f"{len(self._apps)} applications · {len(self._packages)} "
             f"{manager.lower()} packages · click a column to sort · "
             f"≤Installed = installed before records begin)")
         self._update_buttons()
 
-    def _populate(self) -> None:
-        apps = filter_entries(self._apps, self._query)
-        self.apps_store.clear()
-        for app in apps:
-            self.apps_store.append([
-                self._icon_pixbuf(app.icon),
-                _fmt_date(app.install_date, app.install_approx),
-                int(app._install_dt.timestamp()) if app._install_dt else 0,
-                _fmt_date(app.update_date),
-                int(app._dt.timestamp()) if app._dt else 0,
-                app.name,
-                app.source,
-                app.app_id,
-                app.path,
-            ])
+    def _populate(self, which: str = "both") -> None:
+        """(Re)load the given tab(s)' stores with every entry, then refilter.
 
-        packages = filter_entries(self._packages, self._query)
-        manager = (PACKAGE_MANAGERS.get(self._packages[0].source, "Packages")
-                   if self._packages else "Packages")
-        self.pkgs_store.clear()
-        for pkg in packages:
-            self.pkgs_store.append([
-                _fmt_date(pkg.install_date, pkg.install_approx),
-                int(pkg._install_dt.timestamp()) if pkg._install_dt else 0,
-                _fmt_date(pkg.update_date),
-                int(pkg._dt.timestamp()) if pkg._dt else 0,
-                pkg.name,
-                pkg.version,
-                pkg.arch,
-                manager,
-            ])
+        Row building happens only here (reload). Searching just
+        refilters these rows via the filter models, matching against
+        each row's pre-lowercased hidden search-key column.
+        """
+        if which in ("both", "apps"):
+            apps = self._apps
+            self.apps_store.clear()
+            for app in apps:
+                self.apps_store.append([
+                    self._icon_pixbuf(app.icon),
+                    _fmt_date(app.install_date, app.install_approx),
+                    int(app._install_dt.timestamp()) if app._install_dt else 0,
+                    _fmt_date(app.update_date),
+                    int(app._dt.timestamp()) if app._dt else 0,
+                    app.name,
+                    app.source,
+                    app.app_id,
+                    app.path,
+                    f"{app.name} {app.app_id}".lower(),
+                ])
+
+        if which in ("both", "pkgs"):
+            packages = self._packages
+            manager = (PACKAGE_MANAGERS.get(self._packages[0].source, "Packages")
+                       if self._packages else "Packages")
+            self.pkgs_store.clear()
+            for pkg in packages:
+                self.pkgs_store.append([
+                    _fmt_date(pkg.install_date, pkg.install_approx),
+                    int(pkg._install_dt.timestamp()) if pkg._install_dt else 0,
+                    _fmt_date(pkg.update_date),
+                    int(pkg._dt.timestamp()) if pkg._dt else 0,
+                    pkg.name,
+                    pkg.version,
+                    pkg.arch,
+                    manager,
+                    f"{pkg.name} {pkg.version}".lower(),
+                ])
+
+        if which in ("both", "apps"):
+            self.apps_filter.refilter()
+        if which in ("both", "pkgs"):
+            self.pkgs_filter.refilter()
 
     def _icon_pixbuf(self, icon_name: str) -> GdkPixbuf.Pixbuf | None:
         if icon_name in self._icon_cache:
@@ -1289,9 +1387,25 @@ class AppListWindow(_WindowBase):
     # -- filtering / buttons --------------------------------------------
 
     def _on_search_changed(self, entry: Gtk.SearchEntry) -> None:
-        self._query = entry.get_text().strip().lower()
-        self._populate()
+        # Debounce: coalesce a burst of keystrokes into a single
+        # refilter shortly after typing pauses, instead of refiltering
+        # on every character.
+        self._cancel_pending_search()
+        self._search_timeout_id = GLib.timeout_add(150, self._apply_search)
+
+    def _cancel_pending_search(self) -> None:
+        if self._search_timeout_id:
+            GLib.source_remove(self._search_timeout_id)
+            self._search_timeout_id = 0
+
+    def _apply_search(self) -> bool:
+        self._search_timeout_id = 0
+        self._query = self.search_entry.get_text().strip().lower()
+        self._query_holder[0] = self._query
+        self.apps_filter.refilter()
+        self.pkgs_filter.refilter()
         self._update_buttons()
+        return False  # one-shot timeout
 
     def _on_page_switched(self, _notebook, _page, page_num) -> None:
         # NOTE: "switch-page" fires before get_current_page() reflects
@@ -1300,13 +1414,13 @@ class AppListWindow(_WindowBase):
         self._update_buttons(on_apps=(page_num == 0))
 
     @staticmethod
-    def _selected_row(tree: Gtk.TreeView, store: Gtk.ListStore):
-        _model, tree_iter = tree.get_selection().get_selected()
-        return list(store[tree_iter]) if tree_iter is not None else None
+    def _selected_row(tree: Gtk.TreeView):
+        model, tree_iter = tree.get_selection().get_selected()
+        return list(model[tree_iter]) if tree_iter is not None else None
 
     def _selected_app(self) -> AppEntry | None:
         """The full AppEntry for the selected Applications row (if any)."""
-        row = self._selected_row(self.apps_tree, self.apps_store)
+        row = self._selected_row(self.apps_tree)
         if not row:
             return None
         for app in self._apps:
@@ -1320,7 +1434,7 @@ class AppListWindow(_WindowBase):
 
     def _selected_package(self) -> PackageEntry | None:
         """The full PackageEntry for the selected Packages row (if any)."""
-        row = self._selected_row(self.pkgs_tree, self.pkgs_store)
+        row = self._selected_row(self.pkgs_tree)
         if not row:
             return None
         for pkg in self._packages:
@@ -1358,9 +1472,9 @@ class AppListWindow(_WindowBase):
         if on_apps is None:
             on_apps = self.notebook.get_current_page() == 0
         self.launch_btn.set_sensitive(
-            on_apps and self._selected_row(self.apps_tree, self.apps_store) is not None)
+            on_apps and self._selected_row(self.apps_tree) is not None)
         self.details_btn.set_sensitive(
-            not on_apps and self._selected_row(self.pkgs_tree, self.pkgs_store) is not None)
+            not on_apps and self._selected_row(self.pkgs_tree) is not None)
         if getattr(self, "uninstall_btn", None) is None:
             return
         _entry, _is_app, action, error = self._uninstall_context(on_apps)
@@ -1381,7 +1495,7 @@ class AppListWindow(_WindowBase):
     # -- actions ----------------------------------------------------------
 
     def launch_selected_app(self) -> None:
-        row = self._selected_row(self.apps_tree, self.apps_store)
+        row = self._selected_row(self.apps_tree)
         if not row or not row[A_PATH]:
             return
         info = Gio.DesktopAppInfo.new_from_filename(row[A_PATH])
@@ -1395,7 +1509,7 @@ class AppListWindow(_WindowBase):
             self._error("Could not launch this app", str(exc))
 
     def _show_selected_details(self) -> None:
-        row = self._selected_row(self.pkgs_tree, self.pkgs_store)
+        row = self._selected_row(self.pkgs_tree)
         if not row:
             return
         entry = PackageEntry(name=row[P_NAME], version=row[P_VERSION],
