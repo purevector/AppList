@@ -32,6 +32,10 @@ Click any column header to sort by it — the Installed column defaults
 to newest first. Installed and Updated dates are shown separately;
 `≤2026-11-25` in Installed means "installed before records begin"
 (see Dates below). The search box filters both tabs live.
+The **Size** column shows the installed size of each app/package
+as reported by the package manager (dpkg `Installed-Size`, pacman
+`%SIZE%`, rpm `SIZE`; for System apps, the owning package's size),
+also available as `size_bytes` in `--json` output.
 
 **Uninstalling:** the **Uninstall App** button (Applications tab)
 removes Flatpak apps and System apps (via their owning apt package);

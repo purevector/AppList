@@ -94,6 +94,7 @@ class AppEntry:
     # True when install_date is only an upper bound (installed before
     # the retained dpkg logs begin); displayed with a "≤" prefix.
     install_approx: bool = False
+    size_bytes: int | None = None  # installed size (manager-reported)
 
     # Filled in during collection for uninstall support; excluded from
     # JSON output, like the sort keys below.
@@ -115,6 +116,7 @@ class AppEntry:
             "source": self.source,
             "path": self.path,
             "icon": self.icon,
+            "size_bytes": self.size_bytes,
         }
 
 
@@ -128,6 +130,7 @@ class PackageEntry:
     install_date: str | None = None  # first recorded install (ISO date)
     update_date: str | None = None  # last install/upgrade (ISO date)
     install_approx: bool = False  # install_date is a "≤" upper bound
+    size_bytes: int | None = None  # installed size (manager-reported)
 
     _dt: datetime | None = None  # update datetime
     _install_dt: datetime | None = None  # install datetime
@@ -142,6 +145,7 @@ class PackageEntry:
             "update_date": self.update_date,
             "install_approx": self.install_approx,
             "source": self.source,
+            "size_bytes": self.size_bytes,
         }
 
 
@@ -161,6 +165,18 @@ def _fmt_date(iso: str | None, approx: bool = False) -> str:
     if not iso:
         return "Unknown"
     return f"≤{iso}" if approx else iso
+
+
+def _fmt_size(num_bytes: int | None) -> str:
+    """Display form of a byte count; '—' when the size is unknown."""
+    if num_bytes is None or num_bytes < 0:
+        return "—"
+    value = float(num_bytes)
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if value < 1024 or unit == "TiB":
+            return f"{value:.0f} {unit}" if unit == "B" else f"{value:.1f} {unit}"
+        value /= 1024
+    return f"{value:.1f} TiB"  # unreachable; loop always returns
 
 
 def _set_both_dates(entry, install_dt, update_dt, approx: bool = False) -> None:
@@ -318,6 +334,27 @@ def collect_apps(dirs: list[Path] | None = None) -> list[AppEntry]:
     owners_by_path = _dpkg_owners_for_paths(system_paths)
     for path_str, owners in owners_by_path.items():
         by_id[Path(path_str).name]._owner_packages = owners
+    manager_sizes = _dpkg_manager_sizes()
+
+    def _owner_size(owner):
+        # dpkg-query -S omits the arch when only one variant is
+        # installed ("blueman" vs "blueman:amd64"); fall back to
+        # the unique installed variant with that name.
+        if owner in manager_sizes:
+            return manager_sizes[owner]
+        name, arch = owner
+        if arch:
+            return None
+        matches = {v for (n, _a), v in manager_sizes.items() if n == name}
+        return matches.pop() if len(matches) == 1 else None
+
+    for entry in by_id.values():
+        if entry.source == "System" and entry._owner_packages:
+            known = [v for v in (_owner_size(o)
+                                 for o in entry._owner_packages)
+                     if v is not None]
+            if known:
+                entry.size_bytes = sum(known)
     for path_str, (inst_dt, upd_dt, approx) in \
             _dpkg_owner_dates(system_paths, owners_by_path=owners_by_path).items():
         _set_both_dates(by_id[Path(path_str).name], inst_dt, upd_dt, approx)
@@ -569,7 +606,7 @@ def collect_dpkg_packages(info_dir: Path = Path("/var/lib/dpkg/info"),
     if shutil.which("dpkg-query") is None:
         return []
     log_map, earliest_log_dt = _parse_dpkg_log(log_dir)
-    fmt = "${Package}\t${Version}\t${Architecture}\t${Status}\n"
+    fmt = "${Package}\t${Version}\t${Architecture}\t${Status}\t${Installed-Size}\n"
     try:
         out = subprocess.run(
             ["dpkg-query", "-W", "-f=" + fmt],
@@ -580,14 +617,16 @@ def collect_dpkg_packages(info_dir: Path = Path("/var/lib/dpkg/info"),
     packages: list[PackageEntry] = []
     for line in out.splitlines():
         parts = line.split("\t")
-        if len(parts) != 4:
+        if len(parts) != 5:
             continue
-        name, version, arch, status = parts
+        name, version, arch, status, installed_size = parts
         if status != "install ok installed":
             continue
         inst_dt, upd_dt, approx = _package_dates(
             name, arch, info_dir, log_map, earliest_log_dt)
         entry = PackageEntry(name, version, arch, _iso_date(upd_dt), "apt")
+        if installed_size.isdigit():
+            entry.size_bytes = int(installed_size) * 1024  # KiB -> bytes
         _set_both_dates(entry, inst_dt, upd_dt, approx)
         packages.append(entry)
     return packages
@@ -619,6 +658,8 @@ def collect_pacman_packages(local_dir: Path = Path("/var/lib/pacman/local")) -> 
             dt = datetime.fromtimestamp(int(raw), tz=timezone.utc)
         entry = PackageEntry(name, fields.get("VERSION", ""),
                              fields.get("ARCH", ""), _iso_date(dt), "pacman")
+        if fields.get("SIZE", "").isdigit():
+            entry.size_bytes = int(fields["SIZE"])
         # %INSTALLDATE% is rewritten on upgrade, so it serves as both.
         _set_both_dates(entry, dt, dt)
         packages.append(entry)
@@ -628,7 +669,7 @@ def collect_pacman_packages(local_dir: Path = Path("/var/lib/pacman/local")) -> 
 def collect_rpm_packages() -> list[PackageEntry]:
     if shutil.which("rpm") is None:
         return []
-    fmt = "%{NAME}\t%{VERSION}-%{RELEASE}\t%{ARCH}\t%{INSTALLTIME}\n"
+    fmt = "%{NAME}\t%{VERSION}-%{RELEASE}\t%{ARCH}\t%{INSTALLTIME}\t%{SIZE}\n"
     try:
         out = subprocess.run(
             ["rpm", "-qa", "--queryformat", fmt],
@@ -639,13 +680,15 @@ def collect_rpm_packages() -> list[PackageEntry]:
     packages: list[PackageEntry] = []
     for line in out.splitlines():
         parts = line.split("\t")
-        if len(parts) != 4:
+        if len(parts) != 5:
             continue
-        name, version, arch, installtime = parts
+        name, version, arch, installtime, size = parts
         dt = None
         if installtime.isdigit() and int(installtime) > 0:
             dt = datetime.fromtimestamp(int(installtime), tz=timezone.utc)
         entry = PackageEntry(name, version, arch, _iso_date(dt), "rpm")
+        if size.isdigit():  # rpm SIZE is already in bytes
+            entry.size_bytes = int(size)
         # rpm replaces the record on upgrade; INSTALLTIME is both dates.
         _set_both_dates(entry, dt, dt)
         packages.append(entry)
@@ -658,6 +701,30 @@ def collect_packages() -> list[PackageEntry]:
     if Path("/var/lib/pacman/local").is_dir():
         return collect_pacman_packages()
     return collect_rpm_packages()
+
+
+# ---------------------------------------------------------------------------
+# Sizes
+# ---------------------------------------------------------------------------
+
+def _dpkg_manager_sizes() -> dict[tuple[str, str], int]:
+    """(name, arch) -> installed size in bytes (dpkg-query, one call)."""
+    sizes: dict[tuple[str, str], int] = {}
+    if shutil.which("dpkg-query") is None:
+        return sizes
+    fmt = "${Package}\t${Architecture}\t${Installed-Size}\n"
+    try:
+        out = subprocess.run(
+            ["dpkg-query", "-W", "-f=" + fmt],
+            capture_output=True, text=True, timeout=120, check=False,
+        ).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return sizes
+    for line in out.splitlines():
+        parts = line.split("\t")
+        if len(parts) == 3 and parts[2].isdigit():
+            sizes[(parts[0], parts[1])] = int(parts[2]) * 1024  # KiB -> bytes
+    return sizes
 
 
 # ---------------------------------------------------------------------------
@@ -723,12 +790,12 @@ def print_packages(entries: list[PackageEntry]) -> None:
 
 # Applications store columns
 (A_ICON, A_INSTALLED, A_INSTALLED_TS, A_UPDATED, A_UPDATED_TS,
- A_NAME, A_SOURCE, A_ID, A_PATH) = range(9)
-A_SEARCH = 9  # hidden: lowercased "name id" for the filter model
+ A_NAME, A_SOURCE, A_ID, A_PATH, A_SIZE, A_SIZE_BYTES) = range(11)
+A_SEARCH = 11  # hidden: lowercased "name id" for the filter model
 # Packages store columns
 (P_INSTALLED, P_INSTALLED_TS, P_UPDATED, P_UPDATED_TS,
- P_NAME, P_VERSION, P_ARCH, P_SOURCE) = range(8)
-P_SEARCH = 8  # hidden: lowercased "name version" for the filter model
+ P_NAME, P_VERSION, P_ARCH, P_SOURCE, P_SIZE, P_SIZE_BYTES) = range(10)
+P_SEARCH = 10  # hidden: lowercased "name version" for the filter model
 
 PACKAGE_MANAGERS = {"apt": "APT", "dpkg": "APT", "pacman": "Pacman", "rpm": "RPM"}
 
@@ -1161,9 +1228,12 @@ class AppListWindow(_WindowBase):
 
     def _text_column(self, tree: Gtk.TreeView, title: str, text_col: int,
                      sort_col: int, expand: bool = False,
-                     min_width: int = 0) -> Gtk.TreeViewColumn:
+                     min_width: int = 0,
+                     align: float = 0.0) -> Gtk.TreeViewColumn:
         column = Gtk.TreeViewColumn(title)
         renderer = Gtk.CellRendererText()
+        if align:
+            renderer.set_property("xalign", align)
         column.pack_start(renderer, True)
         column.add_attribute(renderer, "text", text_col)
         # NOTE: do not call column.set_sort_column_id() -- the tree's
@@ -1173,6 +1243,11 @@ class AppListWindow(_WindowBase):
         # column wrapper so identity lookups stay valid).
         column._sort_col = sort_col
         self._column_sort_info.append((column, sort_col))
+        # set_sort_column_id() (not called here, see above) is what
+        # normally makes a header clickable; without it real clicks
+        # never emit "clicked" (programmatic emit() still works, which
+        # hid this bug from tests). Enable it explicitly.
+        column.set_clickable(True)
         column.connect("clicked", self._on_column_clicked)
         # FIXED sizing + fixed-height mode (enabled at the end of the
         # page builders): rows are uniform single-line text, and this
@@ -1220,7 +1295,7 @@ class AppListWindow(_WindowBase):
 
     def _make_apps_page(self):
         store = Gtk.ListStore(GdkPixbuf.Pixbuf, str, int, str, int,
-                              str, str, str, str, str)
+                              str, str, str, str, str, int, str)
         store.set_sort_column_id(A_INSTALLED_TS, Gtk.SortType.DESCENDING)
         apps_filter = Gtk.TreeModelFilter(child_model=store)
         query_holder = self._query_holder
@@ -1247,6 +1322,8 @@ class AppListWindow(_WindowBase):
         self._text_column(tree, "Updated", A_UPDATED, A_UPDATED_TS,
                           min_width=115)
         self._text_column(tree, "Name", A_NAME, A_NAME, expand=True)
+        self._text_column(tree, "Size", A_SIZE, A_SIZE_BYTES,
+                          min_width=90, align=1.0)
         self._text_column(tree, "Source", A_SOURCE, A_SOURCE, min_width=90)
         self._text_column(tree, "ID", A_ID, A_ID, expand=True)
         self._mark_sort_column(tree, installed_col, Gtk.SortType.DESCENDING)
@@ -1257,7 +1334,8 @@ class AppListWindow(_WindowBase):
         return tree, store, apps_filter
 
     def _make_packages_page(self):
-        store = Gtk.ListStore(str, int, str, int, str, str, str, str, str)
+        store = Gtk.ListStore(str, int, str, int, str, str, str, str,
+                              str, int, str)
         store.set_sort_column_id(P_INSTALLED_TS, Gtk.SortType.DESCENDING)
         pkgs_filter = Gtk.TreeModelFilter(child_model=store)
         query_holder = self._query_holder
@@ -1276,6 +1354,8 @@ class AppListWindow(_WindowBase):
         self._text_column(tree, "Updated", P_UPDATED, P_UPDATED_TS,
                           min_width=115)
         self._text_column(tree, "Package", P_NAME, P_NAME, expand=True)
+        self._text_column(tree, "Size", P_SIZE, P_SIZE_BYTES,
+                          min_width=90, align=1.0)
         self._text_column(tree, "Version", P_VERSION, P_VERSION, expand=True)
         self._text_column(tree, "Architecture", P_ARCH, P_ARCH, min_width=100)
         self._text_column(tree, "Source", P_SOURCE, P_SOURCE, min_width=80)
@@ -1325,9 +1405,8 @@ class AppListWindow(_WindowBase):
         each row's pre-lowercased hidden search-key column.
         """
         if which in ("both", "apps"):
-            apps = self._apps
             self.apps_store.clear()
-            for app in apps:
+            for app in self._apps:
                 self.apps_store.append([
                     self._icon_pixbuf(app.icon),
                     _fmt_date(app.install_date, app.install_approx),
@@ -1338,6 +1417,8 @@ class AppListWindow(_WindowBase):
                     app.source,
                     app.app_id,
                     app.path,
+                    _fmt_size(app.size_bytes),
+                    app.size_bytes if app.size_bytes is not None else -1,
                     f"{app.name} {app.app_id}".lower(),
                 ])
 
@@ -1356,6 +1437,8 @@ class AppListWindow(_WindowBase):
                     pkg.version,
                     pkg.arch,
                     manager,
+                    _fmt_size(pkg.size_bytes),
+                    pkg.size_bytes if pkg.size_bytes is not None else -1,
                     f"{pkg.name} {pkg.version}".lower(),
                 ])
 
