@@ -1102,6 +1102,47 @@ def build_package_uninstall_action(entry: PackageEntry, *, purge: bool = False,
             f" · Updated: {_fmt_date(entry.update_date)}"))
 
 
+def _uninstall_eligibility(entry, is_app: bool) -> tuple[bool, str]:
+    """(eligible, tooltip) for the Uninstall button, decided cheaply.
+
+    This runs on every selection change, so it must not build a
+    command or spawn subprocesses (no Essential check, no tool
+    availability checks): eligibility is purely a function of the
+    entry's source/owners. The full validation -- Essential refusal
+    included, failing closed -- still happens in the builders when
+    the user actually confirms an uninstall, so an ineligible-at-
+    confirm-time entry (e.g. an Essential package, whose button is
+    now enabled) is refused there with the same message.
+    """
+    if is_app:
+        if entry.source == "Flatpak":
+            scope = entry._flatpak_scope or _flatpak_scope_for_path(
+                Path(entry.path), Path.home())
+            if scope not in ("user", "system"):
+                return False, (f"Cannot determine the Flatpak "
+                               f"installation for {entry.name}.")
+            scope_label = ("your user installation only" if scope == "user"
+                           else "the system installation — affects all "
+                           "users on this machine")
+            return True, (f"Uninstall {entry.name} "
+                          f"({scope_label.split(' —')[0]})")
+        if entry.source == "System":
+            if not entry._owner_packages:
+                return False, (
+                    f"{entry.name} is not owned by any apt package, so "
+                    "AppList has no package transaction to undo.\n"
+                    "It may have been installed manually (e.g. copied to "
+                    "/usr/local/share/applications).")
+            return True, f"Uninstall {entry.name} (system)"
+        return False, (f"{entry.source} apps cannot be uninstalled "
+                       "from AppList: they are not managed by apt or "
+                       "Flatpak's transaction history.")
+    if entry.source != "apt":
+        return False, (f"Only apt packages can be removed from "
+                       f"AppList for now, not {entry.source} packages.")
+    return True, f"Uninstall {entry.name} (system)"
+
+
 def _parse_apt_removed_packages(output: str) -> list[str]:
     """Extract the "will be REMOVED" list from apt-get simulation output."""
     removed: list[str] = []
@@ -1225,13 +1266,24 @@ class AppListWindow(_WindowBase):
         self._query = ""
         self._apps: list[AppEntry] = []
         self._packages: list[PackageEntry] = []
+        # O(1) selection lookups, rebuilt whenever data is applied.
+        self._apps_by_key: dict[tuple[str, str], AppEntry] = {}
+        self._packages_by_key: dict[tuple[str, str, str], PackageEntry] = {}
+        # Background collection state (see reload/_start_load).
+        self._loading = False
+        self._loading_which: str | None = None
+        self._pending_which: str | None = None
+        self._packages_loaded = False
+        # Notebook page as last reported by switch-page; get_current_
+        # page() is stale during that signal (and -1 while unrealized).
+        self._current_page = 0
         self._icon_cache: dict[str, GdkPixbuf.Pixbuf | None] = {}
         self._search_timeout_id = 0
         self._query_holder = [""]
         self._column_sort_info = []  # [(column, sort_col_id)] refs kept alive
 
         self._build_layout()
-        self.reload()
+        self.reload("apps")  # Packages tab loads lazily on first visit
 
     # -- layout ---------------------------------------------------------
 
@@ -1447,41 +1499,113 @@ class AppListWindow(_WindowBase):
 
     # -- data -----------------------------------------------------------
 
-    def reload(self) -> None:
-        """(Re)collect everything, newest first, and apply the search."""
+    def reload(self, which: str = "both") -> None:
+        """(Re)collect in a worker thread, newest first, apply search.
+
+        ``which`` is "both", "apps" or "pkgs". Collection used to run
+        synchronously here (~0.5s of subprocesses/file I/O on the UI
+        thread, including before the window was even shown); it now
+        runs in a daemon thread and applies via GLib.idle_add, like
+        the uninstall progress dialog. The Packages tab is loaded
+        lazily on first visit (see _on_page_switched). A reload
+        requested while one is running is queued via _pending_which
+        and starts when the current one applies, so collectors never
+        run concurrently. No Python-side sort is needed afterwards:
+        _populate() fills stores whose sort column is already
+        Installed/Descending, so Gtk orders the rows (tie order
+        within an equal timestamp may differ from the CLI's).
+        """
+        self._cancel_pending_search()
+        self._query = self.search_entry.get_text().strip().lower()
+        self._query_holder[0] = self._query
+        if self._loading:
+            self._queue_pending(which)
+            return
+        self._start_load(which)
+
+    def _queue_pending(self, which: str) -> None:
+        """Remember a load requested mid-load (strongest scope wins)."""
+        if self._pending_which is None:
+            self._pending_which = which
+        elif self._pending_which != which:
+            self._pending_which = "both"
+
+    def _start_load(self, which: str) -> None:
+        self._loading = True
+        self._loading_which = which
         # Dates/sizes may have changed on disk since the last collect.
         _parse_dpkg_log.cache_clear()
         _dpkg_installed_rows.cache_clear()
         _dpkg_list_mtimes.cache_clear()
-        self._cancel_pending_search()
-        self._query = self.search_entry.get_text().strip().lower()
-        self._query_holder[0] = self._query
-        # No Python-side sort here: _populate() fills stores whose
-        # sort column is already Installed/Descending (reset again
-        # just below), so Gtk orders the rows and a sort_entries()
-        # pass first would be pure duplication. Tie order within an
-        # equal timestamp may therefore differ from the CLI's.
-        self._apps = collect_apps()
-        self._packages = collect_packages()
+        self.status_label.set_text("Loading…")
+        threading.Thread(target=self._load_worker, args=(which,),
+                         daemon=True).start()
 
-        manager = "Packages"
-        if self._packages:
-            manager = PACKAGE_MANAGERS.get(self._packages[0].source, "Packages")
-            self.notebook.set_tab_label_text(
-                self.pkgs_page, f"{manager} Packages")
+    def _load_worker(self, which: str) -> None:
+        apps = pkgs = None
+        error = None
+        try:
+            if which in ("both", "apps"):
+                apps = collect_apps()
+            if which in ("both", "pkgs"):
+                pkgs = collect_packages()
+        except Exception as exc:  # surfaced via _apply_load, never raised
+            error = f"{type(exc).__name__}: {exc}"
+        GLib.idle_add(self._apply_load, which, apps, pkgs, error)
 
-        self._populate()
-        self.apps_store.set_sort_column_id(A_INSTALLED_TS, Gtk.SortType.DESCENDING)
-        self.pkgs_store.set_sort_column_id(P_INSTALLED_TS, Gtk.SortType.DESCENDING)
-        self._mark_sort_by_id(self.apps_tree, A_INSTALLED_TS,
-                              Gtk.SortType.DESCENDING)
-        self._mark_sort_by_id(self.pkgs_tree, P_INSTALLED_TS,
-                              Gtk.SortType.DESCENDING)
-        self.status_label.set_text(
-            f"{len(self._apps)} applications · {len(self._packages)} "
-            f"{manager.lower()} packages · click a column to sort · "
-            f"≤Installed = installed before records begin)")
-        self._update_buttons()
+    def _apply_load(self, which, apps, pkgs, error) -> bool:
+        self._loading = False
+        self._loading_which = None
+        if error is not None:
+            self.status_label.set_text("Load failed — see dialog.")
+            self._error("Could not load installed software", error)
+        else:
+            if apps is not None:
+                self._apps = apps
+                self._apps_by_key = {(a.app_id, a.path): a for a in apps}
+            if pkgs is not None:
+                self._packages = pkgs
+                self._packages_loaded = True
+                self._packages_by_key = {
+                    (p.name, p.version, p.arch): p for p in pkgs}
+                manager = (PACKAGE_MANAGERS.get(pkgs[0].source, "Packages")
+                           if pkgs else "Packages")
+                self.notebook.set_tab_label_text(
+                    self.pkgs_page, f"{manager} Packages")
+            self._populate(which)
+            self._reset_sort(which)
+            self._update_status()
+            self._update_buttons()
+        if self._pending_which is not None:
+            pending, self._pending_which = self._pending_which, None
+            self._start_load(pending)
+        return False  # one-shot idle callback
+
+    def _reset_sort(self, which: str) -> None:
+        if which in ("both", "apps"):
+            self.apps_store.set_sort_column_id(
+                A_INSTALLED_TS, Gtk.SortType.DESCENDING)
+            self._mark_sort_by_id(self.apps_tree, A_INSTALLED_TS,
+                                  Gtk.SortType.DESCENDING)
+        if which in ("both", "pkgs"):
+            self.pkgs_store.set_sort_column_id(
+                P_INSTALLED_TS, Gtk.SortType.DESCENDING)
+            self._mark_sort_by_id(self.pkgs_tree, P_INSTALLED_TS,
+                                  Gtk.SortType.DESCENDING)
+
+    def _update_status(self) -> None:
+        if self._packages_loaded:
+            manager = (PACKAGE_MANAGERS.get(self._packages[0].source,
+                                            "Packages")
+                       if self._packages else "Packages")
+            self.status_label.set_text(
+                f"{len(self._apps)} applications · {len(self._packages)} "
+                f"{manager.lower()} packages · click a column to sort · "
+                f"≤Installed = installed before records begin)")
+        else:
+            self.status_label.set_text(
+                f"{len(self._apps)} applications · click a column "
+                f"to sort · ≤Installed = installed before records begin")
 
     def _populate(self, which: str = "both") -> None:
         """(Re)load the given tab(s)' stores with every entry, then refilter.
@@ -1571,8 +1695,12 @@ class AppListWindow(_WindowBase):
         self._search_timeout_id = 0
         self._query = self.search_entry.get_text().strip().lower()
         self._query_holder[0] = self._query
-        self.apps_filter.refilter()
-        self.pkgs_filter.refilter()
+        # Refilter only the visible tab; the other tab refilters when
+        # it becomes visible (see _on_page_switched).
+        if self._current_page == 0:
+            self.apps_filter.refilter()
+        elif self._packages_loaded:
+            self.pkgs_filter.refilter()
         self._update_buttons()
         return False  # one-shot timeout
 
@@ -1580,39 +1708,74 @@ class AppListWindow(_WindowBase):
         # NOTE: "switch-page" fires before get_current_page() reflects
         # the new page, so pass the signal's page number explicitly --
         # reading the notebook here would use the stale page.
+        if getattr(self, "launch_btn", None) is None:
+            return  # layout still being built
+        self._current_page = page_num
+        if page_num == 0:
+            self.apps_filter.refilter()
+        elif not self._packages_loaded:
+            # First visit: collect packages in the background.
+            if self._loading:
+                if self._loading_which == "apps":
+                    self._queue_pending("pkgs")
+                # "both"/"pkgs" already in flight covers this visit.
+            else:
+                self.reload("pkgs")
+        else:
+            self.pkgs_filter.refilter()
         self._update_buttons(on_apps=(page_num == 0))
 
     @staticmethod
-    def _selected_row(tree: Gtk.TreeView):
+    def _selected_iter(tree: Gtk.TreeView):
+        """(model, iter) of the selection, or None -- without copying
+        the whole row (this runs inside _update_buttons, i.e. on
+        every selection change)."""
         model, tree_iter = tree.get_selection().get_selected()
-        return list(model[tree_iter]) if tree_iter is not None else None
+        return (model, tree_iter) if tree_iter is not None else None
+
+    @staticmethod
+    def _selected_row(tree: Gtk.TreeView):
+        selected = AppListWindow._selected_iter(tree)
+        if selected is None:
+            return None
+        model, tree_iter = selected
+        return list(model[tree_iter])
 
     def _selected_app(self) -> AppEntry | None:
         """The full AppEntry for the selected Applications row (if any)."""
-        row = self._selected_row(self.apps_tree)
-        if not row:
+        selected = self._selected_iter(self.apps_tree)
+        if selected is None:
             return None
-        for app in self._apps:
-            if app.app_id == row[A_ID] and app.path == row[A_PATH]:
-                return app
+        model, tree_iter = selected
+        app_id = model.get_value(tree_iter, A_ID)
+        path = model.get_value(tree_iter, A_PATH)
+        entry = self._apps_by_key.get((app_id, path))
+        if entry is not None:
+            return entry
         # Fallback (e.g. row not from the current collection): a bare
         # entry without owner/scope data -- uninstall will refuse it.
-        return AppEntry(name=row[A_NAME], app_id=row[A_ID],
-                        date=row[A_UPDATED], source=row[A_SOURCE],
-                        path=row[A_PATH])
+        return AppEntry(name=model.get_value(tree_iter, A_NAME),
+                        app_id=app_id,
+                        date=model.get_value(tree_iter, A_UPDATED),
+                        source=model.get_value(tree_iter, A_SOURCE),
+                        path=path)
 
     def _selected_package(self) -> PackageEntry | None:
         """The full PackageEntry for the selected Packages row (if any)."""
-        row = self._selected_row(self.pkgs_tree)
-        if not row:
+        selected = self._selected_iter(self.pkgs_tree)
+        if selected is None:
             return None
-        for pkg in self._packages:
-            if (pkg.name, pkg.version, pkg.arch) == \
-                    (row[P_NAME], row[P_VERSION], row[P_ARCH]):
-                return pkg
-        return PackageEntry(name=row[P_NAME], version=row[P_VERSION],
-                            arch=row[P_ARCH], date=row[P_UPDATED],
-                            source=row[P_SOURCE].lower())
+        model, tree_iter = selected
+        key = (model.get_value(tree_iter, P_NAME),
+               model.get_value(tree_iter, P_VERSION),
+               model.get_value(tree_iter, P_ARCH))
+        entry = self._packages_by_key.get(key)
+        if entry is not None:
+            return entry
+        return PackageEntry(name=key[0], version=key[1], arch=key[2],
+                            date=model.get_value(tree_iter, P_UPDATED),
+                            source=model.get_value(
+                                tree_iter, P_SOURCE).lower())
 
     def _uninstall_context(self, on_apps: bool | None = None):
         """(entry, is_app, default_action, error) for the current selection.
@@ -1641,25 +1804,28 @@ class AppListWindow(_WindowBase):
         if on_apps is None:
             on_apps = self.notebook.get_current_page() == 0
         self.launch_btn.set_sensitive(
-            on_apps and self._selected_row(self.apps_tree) is not None)
+            on_apps and self._selected_iter(self.apps_tree) is not None)
         self.details_btn.set_sensitive(
-            not on_apps and self._selected_row(self.pkgs_tree) is not None)
+            not on_apps and self._selected_iter(self.pkgs_tree) is not None)
         if getattr(self, "uninstall_btn", None) is None:
             return
-        _entry, _is_app, action, error = self._uninstall_context(on_apps)
+        # Cheap eligibility only (see _uninstall_eligibility): no
+        # command building and no subprocess on this hot path. The
+        # full validation, Essential refusal included, happens when
+        # the uninstall dialog is actually opened (_uninstall_context).
+        entry = (self._selected_app() if on_apps
+                 else self._selected_package())
         self.uninstall_btn.set_label(
             "Uninstall _App" if on_apps else "_Remove Package")
-        self.uninstall_btn.set_sensitive(action is not None)
-        if error:
-            self.uninstall_btn.set_tooltip_text(error)
-        elif action is not None:
-            self.uninstall_btn.set_tooltip_text(
-                f"Uninstall {action.title} "
-                f"({action.scope_label.split(' —')[0]})")
-        else:
+        if entry is None:
+            self.uninstall_btn.set_sensitive(False)
             self.uninstall_btn.set_tooltip_text(
                 "Uninstall the selected app" if on_apps
                 else "Remove the selected package")
+        else:
+            eligible, tooltip = _uninstall_eligibility(entry, on_apps)
+            self.uninstall_btn.set_sensitive(eligible)
+            self.uninstall_btn.set_tooltip_text(tooltip)
 
     # -- actions ----------------------------------------------------------
 
@@ -1684,12 +1850,9 @@ class AppListWindow(_WindowBase):
             self._error("Could not launch this app", str(exc))
 
     def _show_selected_details(self) -> None:
-        row = self._selected_row(self.pkgs_tree)
-        if not row:
+        entry = self._selected_package()
+        if entry is None:
             return
-        entry = PackageEntry(name=row[P_NAME], version=row[P_VERSION],
-                             arch=row[P_ARCH], date=row[P_UPDATED],
-                             source=row[P_SOURCE].lower())
         # NOTE: PyGObject's Gtk.Dialog buttons= takes flat pairs, not a
         # list of tuples -- passing [("_Close", ...)] raises ValueError
         # ("Must pass an even number of arguments") and no dialog opens.
@@ -1700,11 +1863,28 @@ class AppListWindow(_WindowBase):
         text = Gtk.TextView()
         text.set_editable(False)
         text.set_monospace(True)
-        text.get_buffer().set_text(package_details(entry))
+        # Fetch details off-thread: package_details() is a subprocess
+        # (30s timeout) and used to block before the dialog appeared.
+        # The result is applied only if the dialog is still open.
+        text.get_buffer().set_text("Loading details…")
         scrolled = Gtk.ScrolledWindow()
         scrolled.add(text)
         dialog.get_content_area().pack_start(scrolled, True, True, 0)
+        state = {"alive": True}
+        dialog.connect("destroy", lambda *_: state.update(alive=False))
+
+        def worker() -> None:
+            details = package_details(entry)
+
+            def apply() -> bool:
+                if state["alive"]:
+                    text.get_buffer().set_text(details)
+                return False
+
+            GLib.idle_add(apply)
+
         dialog.show_all()
+        threading.Thread(target=worker, daemon=True).start()
         dialog.run()
         dialog.destroy()
 
