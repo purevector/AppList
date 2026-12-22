@@ -327,27 +327,35 @@ def collect_apps(dirs: list[Path] | None = None) -> list[AppEntry]:
     owners_by_path = _dpkg_owners_for_paths(system_paths)
     for path_str, owners in owners_by_path.items():
         by_id[Path(path_str).name]._owner_packages = owners
-    manager_sizes = _dpkg_manager_sizes()
+    # Only pay for the sizes query when a System app actually has a
+    # dpkg owner to size from; indexed by name once for the fallback
+    # below instead of scanning the whole size map per owner.
+    if any(e.source == "System" and e._owner_packages
+           for e in by_id.values()):
+        manager_sizes = _dpkg_manager_sizes()
+        sizes_by_name: dict[str, set[int]] = {}
+        for (pkg_name, _arch), size in manager_sizes.items():
+            sizes_by_name.setdefault(pkg_name, set()).add(size)
 
-    def _owner_size(owner):
-        # dpkg-query -S omits the arch when only one variant is
-        # installed ("blueman" vs "blueman:amd64"); fall back to
-        # the unique installed variant with that name.
-        if owner in manager_sizes:
-            return manager_sizes[owner]
-        name, arch = owner
-        if arch:
-            return None
-        matches = {v for (n, _a), v in manager_sizes.items() if n == name}
-        return matches.pop() if len(matches) == 1 else None
+        def _owner_size(owner):
+            # dpkg-query -S omits the arch when only one variant is
+            # installed ("blueman" vs "blueman:amd64"); fall back to
+            # the unique installed variant with that name.
+            if owner in manager_sizes:
+                return manager_sizes[owner]
+            name, arch = owner
+            if arch:
+                return None
+            matches = sizes_by_name.get(name)
+            return next(iter(matches)) if matches and len(matches) == 1 else None
 
-    for entry in by_id.values():
-        if entry.source == "System" and entry._owner_packages:
-            known = [v for v in (_owner_size(o)
-                                 for o in entry._owner_packages)
-                     if v is not None]
-            if known:
-                entry.size_bytes = sum(known)
+        for entry in by_id.values():
+            if entry.source == "System" and entry._owner_packages:
+                known = [v for v in (_owner_size(o)
+                                     for o in entry._owner_packages)
+                         if v is not None]
+                if known:
+                    entry.size_bytes = sum(known)
     for path_str, (inst_dt, upd_dt, approx) in \
             _dpkg_owner_dates(system_paths, owners_by_path=owners_by_path).items():
         _set_both_dates(by_id[Path(path_str).name], inst_dt, upd_dt, approx)
@@ -367,20 +375,52 @@ def collect_apps(dirs: list[Path] | None = None) -> list[AppEntry]:
 # Packages (dpkg / pacman / rpm)
 # ---------------------------------------------------------------------------
 
+@lru_cache(maxsize=4)
+def _dpkg_list_mtimes(info_dir: Path) -> dict[str, datetime]:
+    """Map of ``<package>.list`` file name -> mtime for an info dir.
+
+    One directory scan instead of one or two ``stat()`` calls per
+    package (thousands of packages). Cached; callers that reload
+    clear it alongside the dpkg-log cache.
+    """
+    mtimes: dict[str, datetime] = {}
+    try:
+        scan = os.scandir(info_dir)
+    except OSError:
+        return mtimes
+    with scan:
+        for entry in scan:
+            if not entry.name.endswith(".list"):
+                continue
+            try:
+                st = entry.stat()
+            except OSError:
+                continue
+            mtimes[entry.name] = datetime.fromtimestamp(
+                st.st_mtime, tz=timezone.utc)
+    return mtimes
+
+
 def _dpkg_list_dt(name: str, arch: str = "",
                   info_dir: Path = Path("/var/lib/dpkg/info")) -> datetime | None:
     """Install/update time of a dpkg package (its .list file's mtime)."""
+    mtimes = _dpkg_list_mtimes(info_dir)
     candidates = [f"{name}:{arch}.list", f"{name}.list"] if arch else [f"{name}.list"]
     for candidate in candidates:
-        dt = _mtime_dt(info_dir / candidate)
+        dt = mtimes.get(candidate)
         if dt is not None:
             return dt
     return None
 
 
-_DPKG_TS_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2}) ")
-_DPKG_LOG_RE = re.compile(
-    r"^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2}) (install|upgrade) (\S+)")
+# One regex for a dpkg.log line: timestamp groups 1-6, then optionally
+# the action (group 7) and package token (group 8) of an
+# install/upgrade line. Any timestamped line still counts towards the
+# retained-logs window even when groups 7/8 are absent.
+_DPKG_LINE_RE = re.compile(
+    r"^(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2}) "
+    r"(?:(install|upgrade) (\S+))?")
+_ARCH_RE = re.compile(r"[a-z0-9-]+")
 
 
 def _local_tz():
@@ -410,44 +450,64 @@ def _parse_dpkg_log(log_dir: Path = Path("/var/log")):
     for path in files:
         opener = gzip.open if path.name.endswith(".gz") else open
         try:
-            with opener(path, "rt", encoding="utf-8", errors="replace") as fh:
-                lines = fh.readlines()
+            fh = opener(path, "rt", encoding="utf-8", errors="replace")
         except OSError:
             continue
-        for line in lines:
-            # Any timestamped line counts towards the retained-logs
-            # window (used as the install-date bound for pre-log
-            # packages); only install/upgrade lines update packages.
-            ts_match = _DPKG_TS_RE.match(line)
-            if not ts_match:
-                continue
-            try:
-                naive = datetime.strptime(
-                    f"{ts_match.group(1)} {ts_match.group(2)}",
-                    "%Y-%m-%d %H:%M:%S")
-            except ValueError:
-                continue
-            dt = naive.replace(tzinfo=local_tz)
-            if earliest is None or dt < earliest:
-                earliest = dt
-            match = _DPKG_LOG_RE.match(line)
-            if not match:
-                continue
-            action, token = match.group(3), match.group(4)
-            name, sep, arch = token.rpartition(":")
-            if not sep or not re.fullmatch(r"[a-z0-9-]+", arch):
-                name, arch = token, ""
-            first_install, last_txn = per_package.get((name, arch), (None, None))
-            if action == "install" and (first_install is None or dt < first_install):
-                first_install = dt
-            if last_txn is None or dt > last_txn:
-                last_txn = dt
-            per_package[(name, arch)] = (first_install, last_txn)
+        with fh:
+            for line in fh:
+                # Any timestamped line counts towards the retained-logs
+                # window (used as the install-date bound for pre-log
+                # packages); only install/upgrade lines update packages.
+                # The timestamp fields are fixed-width digits, so build
+                # the datetime from int() groups -- strptime() per line
+                # (with its per-call locale lookups) dominated the parse.
+                match = _DPKG_LINE_RE.match(line)
+                if not match:
+                    continue
+                try:
+                    dt = datetime(
+                        int(match.group(1)), int(match.group(2)),
+                        int(match.group(3)), int(match.group(4)),
+                        int(match.group(5)), int(match.group(6)),
+                        tzinfo=local_tz)
+                except ValueError:
+                    continue
+                if earliest is None or dt < earliest:
+                    earliest = dt
+                action, token = match.group(7), match.group(8)
+                if action is None:
+                    continue
+                name, sep, arch = token.rpartition(":")
+                if not sep or not _ARCH_RE.fullmatch(arch):
+                    name, arch = token, ""
+                first_install, last_txn = per_package.get(
+                    (name, arch), (None, None))
+                if action == "install" and (
+                        first_install is None or dt < first_install):
+                    first_install = dt
+                if last_txn is None or dt > last_txn:
+                    last_txn = dt
+                per_package[(name, arch)] = (first_install, last_txn)
     return per_package, earliest
 
 
+def _index_by_name(log_map: dict) -> dict[str, list]:
+    """Map package name -> its ``log_map`` values across all arches.
+
+    Built once per collection so the arch-fallback in
+    :func:`_package_dates` is a dict lookup instead of a scan of the
+    whole log map for every package that misses its exact arch
+    (the common case: most packages have no arch-suffixed log line).
+    """
+    by_name: dict[str, list] = {}
+    for (pkg_name, _arch), value in log_map.items():
+        by_name.setdefault(pkg_name, []).append(value)
+    return by_name
+
+
 def _package_dates(name: str, arch: str, info_dir: Path,
-                   log_map: dict, earliest_log_dt: datetime | None):
+                   log_map: dict, earliest_log_dt: datetime | None,
+                   *, by_name: dict[str, list] | None = None):
     """(install_dt, update_dt, install_is_upper_bound) for a dpkg package.
 
     Exact when the package was installed within the retained dpkg
@@ -460,7 +520,10 @@ def _package_dates(name: str, arch: str, info_dir: Path,
     list_dt = _dpkg_list_dt(name, arch, info_dir)
     entry = log_map.get((name, arch))
     if entry is None:  # fall back to any arch of the same package
-        candidates = [v for (n, _a), v in log_map.items() if n == name]
+        if by_name is not None:
+            candidates = by_name.get(name, [])
+        else:
+            candidates = [v for (n, _a), v in log_map.items() if n == name]
         if candidates:
             entry = max(candidates, key=lambda v: v[1] or datetime.min.replace(tzinfo=timezone.utc))
     if entry is None:
@@ -582,11 +645,13 @@ def _dpkg_owner_dates(
     if not owners_by_path:
         return {}
     log_map, earliest = _parse_dpkg_log()
+    by_name = _index_by_name(log_map)
     dates: dict[str, tuple[datetime | None, datetime | None, bool]] = {}
     for path, owners in owners_by_path.items():
         best = None
         for name, arch in owners:
-            candidate = _package_dates(name, arch, info_dir, log_map, earliest)
+            candidate = _package_dates(name, arch, info_dir, log_map,
+                                         earliest, by_name=by_name)
             if candidate[1] is not None and (
                     best is None or candidate[1] > (best[1] or candidate[1])):
                 best = candidate  # several owners: latest update wins
@@ -595,11 +660,16 @@ def _dpkg_owner_dates(
     return dates
 
 
-def collect_dpkg_packages(info_dir: Path = Path("/var/lib/dpkg/info"),
-                          log_dir: Path = Path("/var/log")) -> list[PackageEntry]:
+@lru_cache(maxsize=1)
+def _dpkg_installed_rows() -> tuple[tuple[str, str, str, str, str], ...]:
+    """Every ``dpkg-query -W`` row in one call, shared by the package
+    list and the app-size lookup (previously two near-identical
+    queries per GUI reload). Each row is (name, version, arch,
+    status, installed-size KiB). Cached like the dpkg-log parse;
+    cleared on reload.
+    """
     if shutil.which("dpkg-query") is None:
-        return []
-    log_map, earliest_log_dt = _parse_dpkg_log(log_dir)
+        return ()
     fmt = "${Package}\t${Version}\t${Architecture}\t${Status}\t${Installed-Size}\n"
     try:
         out = subprocess.run(
@@ -607,17 +677,27 @@ def collect_dpkg_packages(info_dir: Path = Path("/var/lib/dpkg/info"),
             capture_output=True, text=True, timeout=120, check=False,
         ).stdout
     except (OSError, subprocess.TimeoutExpired):
-        return []
-    packages: list[PackageEntry] = []
+        return ()
+    rows: list[tuple[str, str, str, str, str]] = []
     for line in out.splitlines():
         parts = line.split("\t")
-        if len(parts) != 5:
-            continue
-        name, version, arch, status, installed_size = parts
+        if len(parts) == 5:
+            rows.append((parts[0], parts[1], parts[2], parts[3], parts[4]))
+    return tuple(rows)
+
+
+def collect_dpkg_packages(info_dir: Path = Path("/var/lib/dpkg/info"),
+                          log_dir: Path = Path("/var/log")) -> list[PackageEntry]:
+    if shutil.which("dpkg-query") is None:
+        return []
+    log_map, earliest_log_dt = _parse_dpkg_log(log_dir)
+    by_name = _index_by_name(log_map)
+    packages: list[PackageEntry] = []
+    for name, version, arch, status, installed_size in _dpkg_installed_rows():
         if status != "install ok installed":
             continue
         inst_dt, upd_dt, approx = _package_dates(
-            name, arch, info_dir, log_map, earliest_log_dt)
+            name, arch, info_dir, log_map, earliest_log_dt, by_name=by_name)
         entry = PackageEntry(name, version, arch, _iso_date(upd_dt), "apt")
         if installed_size.isdigit():
             entry.size_bytes = int(installed_size) * 1024  # KiB -> bytes
@@ -702,22 +782,11 @@ def collect_packages() -> list[PackageEntry]:
 # ---------------------------------------------------------------------------
 
 def _dpkg_manager_sizes() -> dict[tuple[str, str], int]:
-    """(name, arch) -> installed size in bytes (dpkg-query, one call)."""
+    """(name, arch) -> installed size in bytes (shared dpkg-query)."""
     sizes: dict[tuple[str, str], int] = {}
-    if shutil.which("dpkg-query") is None:
-        return sizes
-    fmt = "${Package}\t${Architecture}\t${Installed-Size}\n"
-    try:
-        out = subprocess.run(
-            ["dpkg-query", "-W", "-f=" + fmt],
-            capture_output=True, text=True, timeout=120, check=False,
-        ).stdout
-    except (OSError, subprocess.TimeoutExpired):
-        return sizes
-    for line in out.splitlines():
-        parts = line.split("\t")
-        if len(parts) == 3 and parts[2].isdigit():
-            sizes[(parts[0], parts[1])] = int(parts[2]) * 1024  # KiB -> bytes
+    for name, _version, arch, _status, installed_size in _dpkg_installed_rows():
+        if installed_size.isdigit():
+            sizes[(name, arch)] = int(installed_size) * 1024  # KiB -> bytes
     return sizes
 
 
@@ -1380,14 +1449,20 @@ class AppListWindow(_WindowBase):
 
     def reload(self) -> None:
         """(Re)collect everything, newest first, and apply the search."""
-        _parse_dpkg_log.cache_clear()  # dates may have changed on disk
+        # Dates/sizes may have changed on disk since the last collect.
+        _parse_dpkg_log.cache_clear()
+        _dpkg_installed_rows.cache_clear()
+        _dpkg_list_mtimes.cache_clear()
         self._cancel_pending_search()
         self._query = self.search_entry.get_text().strip().lower()
         self._query_holder[0] = self._query
-        self._apps = sort_entries(
-            collect_apps(), oldest_first=False)
-        self._packages = sort_entries(
-            collect_packages(), oldest_first=False)
+        # No Python-side sort here: _populate() fills stores whose
+        # sort column is already Installed/Descending (reset again
+        # just below), so Gtk orders the rows and a sort_entries()
+        # pass first would be pure duplication. Tie order within an
+        # equal timestamp may therefore differ from the CLI's.
+        self._apps = collect_apps()
+        self._packages = collect_packages()
 
         manager = "Packages"
         if self._packages:
