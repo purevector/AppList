@@ -168,15 +168,10 @@ def _fmt_date(iso: str | None, approx: bool = False) -> str:
 
 
 def _fmt_size(num_bytes: int | None) -> str:
-    """Display form of a byte count; '—' when the size is unknown."""
+    """Display form of a byte count in MB; '—' when the size is unknown."""
     if num_bytes is None or num_bytes < 0:
         return "—"
-    value = float(num_bytes)
-    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
-        if value < 1024 or unit == "TiB":
-            return f"{value:.0f} {unit}" if unit == "B" else f"{value:.1f} {unit}"
-        value /= 1024
-    return f"{value:.1f} TiB"  # unreachable; loop always returns
+    return f"{num_bytes / 1024**2:.2f} MB"
 
 
 def _set_both_dates(entry, install_dt, update_dt, approx: bool = False) -> None:
@@ -1322,8 +1317,8 @@ class AppListWindow(_WindowBase):
         self._text_column(tree, "Updated", A_UPDATED, A_UPDATED_TS,
                           min_width=115)
         self._text_column(tree, "Name", A_NAME, A_NAME, expand=True)
-        self._text_column(tree, "Size", A_SIZE, A_SIZE_BYTES,
-                          min_width=90, align=1.0)
+        self._text_column(tree, "Size (MB)", A_SIZE, A_SIZE_BYTES,
+                          min_width=105, align=1.0)
         self._text_column(tree, "Source", A_SOURCE, A_SOURCE, min_width=90)
         self._text_column(tree, "ID", A_ID, A_ID, expand=True)
         self._mark_sort_column(tree, installed_col, Gtk.SortType.DESCENDING)
@@ -1354,8 +1349,8 @@ class AppListWindow(_WindowBase):
         self._text_column(tree, "Updated", P_UPDATED, P_UPDATED_TS,
                           min_width=115)
         self._text_column(tree, "Package", P_NAME, P_NAME, expand=True)
-        self._text_column(tree, "Size", P_SIZE, P_SIZE_BYTES,
-                          min_width=90, align=1.0)
+        self._text_column(tree, "Size (MB)", P_SIZE, P_SIZE_BYTES,
+                          min_width=105, align=1.0)
         self._text_column(tree, "Version", P_VERSION, P_VERSION, expand=True)
         self._text_column(tree, "Architecture", P_ARCH, P_ARCH, min_width=100)
         self._text_column(tree, "Source", P_SOURCE, P_SOURCE, min_width=80)
