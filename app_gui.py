@@ -54,6 +54,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -76,9 +77,6 @@ try:
 except (ImportError, ValueError) as exc:  # GUI unavailable; CLI still works
     Gdk = GdkPixbuf = Gio = Gtk = GLib = None  # type: ignore[assignment]
     _GTK_IMPORT_ERROR = exc
-
-
-EPOCH_MIN = datetime.min.replace(tzinfo=timezone.utc)
 
 
 @dataclass
@@ -493,6 +491,7 @@ def _parse_flatpak_history() -> dict[str, tuple[datetime, datetime]]:
             out = subprocess.run(
                 ["flatpak", "history", installation],
                 capture_output=True, text=True, timeout=60, check=False,
+                env={**os.environ, "LC_ALL": "C"},
             ).stdout
         except (OSError, subprocess.TimeoutExpired):
             continue
@@ -852,17 +851,32 @@ class UninstallAction:
 
 @lru_cache(maxsize=1024)
 def _dpkg_is_essential(spec: str) -> bool:
-    """True if dpkg marks ``spec`` ("name[:arch]") as Essential: yes."""
+    """True if dpkg marks ``spec`` ("name[:arch]") as Essential: yes.
+
+    Fails closed: any failure to verify raises
+    :class:`EssentialPackageError` (refusing the uninstall) rather
+    than silently allowing it. A bare multiarch spec can match
+    several variants (one line each), so any ``yes`` line counts.
+    """
     if shutil.which("dpkg-query") is None:
-        return False
+        raise EssentialPackageError(
+            f"Refusing to uninstall {spec}: cannot verify whether it "
+            "is an Essential package (dpkg-query not found).")
     try:
         out = subprocess.run(
             ["dpkg-query", "-W", "-f=${Essential}", spec],
             capture_output=True, text=True, timeout=15, check=False,
         )
-    except (OSError, subprocess.TimeoutExpired):
-        return False
-    return out.stdout.strip().lower() == "yes"
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise EssentialPackageError(
+            f"Refusing to uninstall {spec}: cannot verify whether it "
+            f"is an Essential package ({exc}).") from exc
+    if out.returncode != 0:
+        raise EssentialPackageError(
+            f"Refusing to uninstall {spec}: cannot verify whether it "
+            "is an Essential package (dpkg-query failed).")
+    return any(line.strip().lower() == "yes"
+               for line in out.stdout.splitlines())
 
 
 def _apt_spec(name: str, arch: str) -> str:
@@ -1066,7 +1080,8 @@ def _apt_removal_preview_uncached(targets: tuple[str, ...], *,
     cmd.extend(targets)
     try:
         result = subprocess.run(cmd, capture_output=True, text=True,
-                                timeout=120, check=False)
+                                timeout=120, check=False,
+                                env={**os.environ, "LC_ALL": "C"})
     except (OSError, subprocess.TimeoutExpired) as exc:
         return f"apt simulation failed: {exc}"
     combined = f"{result.stdout}\n{result.stderr}"
@@ -1365,6 +1380,7 @@ class AppListWindow(_WindowBase):
 
     def reload(self) -> None:
         """(Re)collect everything, newest first, and apply the search."""
+        _parse_dpkg_log.cache_clear()  # dates may have changed on disk
         self._cancel_pending_search()
         self._query = self.search_entry.get_text().strip().lower()
         self._query_holder[0] = self._query
@@ -1576,7 +1592,13 @@ class AppListWindow(_WindowBase):
         row = self._selected_row(self.apps_tree)
         if not row or not row[A_PATH]:
             return
-        info = Gio.DesktopAppInfo.new_from_filename(row[A_PATH])
+        # PyGObject raises TypeError (not a None return, and not
+        # necessarily GLib.Error) when the constructor returns NULL
+        # for a missing/invalid .desktop file.
+        try:
+            info = Gio.DesktopAppInfo.new_from_filename(row[A_PATH])
+        except (GLib.Error, TypeError):
+            info = None
         if info is None:
             self._error("Could not launch this app",
                         f"No desktop entry could be loaded from:\n{row[A_PATH]}")
@@ -1928,9 +1950,9 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--limit must be >= 0")
 
     if args.packages:
-        entries = collect_packages()
         if args.source:
             parser.error("--source only applies to application mode")
+        entries = collect_packages()
         if args.search:
             entries = filter_entries(entries, args.search)
     else:
@@ -1972,4 +1994,19 @@ def main(argv: list[str] | None = None) -> int:
 
 if __name__ == "__main__":
     # No arguments: open the GUI. Any argument: command-line mode.
-    raise SystemExit(gui_main() if len(sys.argv) == 1 else main())
+    # Restore the default SIGPIPE disposition so piping the CLI to
+    # e.g. `head` kills it silently (standard Unix filter behaviour)
+    # instead of raising BrokenPipeError with a traceback.
+    try:
+        signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+    except (AttributeError, ValueError, OSError):
+        pass
+    try:
+        raise SystemExit(gui_main() if len(sys.argv) == 1 else main())
+    except BrokenPipeError:
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+            os.dup2(devnull, sys.stdout.fileno())
+        except OSError:
+            pass
+        raise SystemExit(1)
