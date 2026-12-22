@@ -98,6 +98,10 @@ class AppEntry:
     # JSON output, like the sort keys below.
     _flatpak_scope: str | None = None  # "user" | "system" (Flatpak apps)
     _owner_packages: tuple[tuple[str, str], ...] = ()  # dpkg owners (name, arch)
+    # True when this (non-System) entry shadows a System .desktop file
+    # of the same name, so _owner_packages/dates/size above were copied
+    # from that system file's dpkg owner (see collect_apps).
+    _shadows_system: bool = False
 
     # sort keys filled in during collection; excluded from JSON output
     _dt: datetime | None = None  # update datetime
@@ -280,6 +284,9 @@ def collect_apps(dirs: list[Path] | None = None) -> list[AppEntry]:
         dirs = desktop_dirs()
     home = Path.home()
     by_id: dict[str, AppEntry] = {}  # later (higher-precedence) dirs win
+    # Highest-precedence System entry per file name, kept even when a
+    # later Local/Flatpak/Snap entry shadows it (see below).
+    shadowed_system_by_name: dict[str, AppEntry] = {}
 
     for directory in dirs:
         if not directory.is_dir():
@@ -308,6 +315,8 @@ def collect_apps(dirs: list[Path] | None = None) -> list[AppEntry]:
             # record, so install == update == file time. The overrides
             # below refine this where transaction logs exist.
             _set_both_dates(entry, dt, dt)
+            if entry.source == "System":
+                shadowed_system_by_name[path.name] = entry
             by_id[path.name] = entry
 
     # Record each Flatpak app's installation scope (needed to uninstall
@@ -315,6 +324,17 @@ def collect_apps(dirs: list[Path] | None = None) -> list[AppEntry]:
     for entry in by_id.values():
         if entry.source == "Flatpak":
             entry._flatpak_scope = _flatpak_scope_for_path(Path(entry.path), home)
+
+    # A user-local .desktop file (e.g. a copy of firefox.desktop with
+    # a tweaked Exec=) shadows the system one of the same name. Keep
+    # the winning entry for launching, but enrich it from the shadowed
+    # system file's dpkg owner below: dates, size and uninstall then
+    # follow the package that actually provides the app.
+    for filename, system_entry in shadowed_system_by_name.items():
+        winner = by_id.get(filename)
+        if winner is not None and winner is not system_entry \
+                and winner.source != "System":
+            winner._shadows_system = True
 
     # System (.desktop) files shipped in a .deb keep the timestamp from
     # when the package was *built*, not when it was installed here --
@@ -324,14 +344,21 @@ def collect_apps(dirs: list[Path] | None = None) -> list[AppEntry]:
     # the owner package(s) themselves for uninstall support.
     system_paths = [Path(e.path) for e in by_id.values()
                     if e.source == "System"]
+    _seen_system_paths = set(system_paths)
+    for filename, system_entry in shadowed_system_by_name.items():
+        if by_id.get(filename) is system_entry:
+            continue  # the shadowed candidate is the winner itself
+        shadowed_path = Path(system_entry.path)
+        if shadowed_path not in _seen_system_paths:
+            system_paths.append(shadowed_path)
+            _seen_system_paths.add(shadowed_path)
     owners_by_path = _dpkg_owners_for_paths(system_paths)
     for path_str, owners in owners_by_path.items():
         by_id[Path(path_str).name]._owner_packages = owners
-    # Only pay for the sizes query when a System app actually has a
+    # Only pay for the sizes query when an app actually has a
     # dpkg owner to size from; indexed by name once for the fallback
     # below instead of scanning the whole size map per owner.
-    if any(e.source == "System" and e._owner_packages
-           for e in by_id.values()):
+    if any(e._owner_packages for e in by_id.values()):
         manager_sizes = _dpkg_manager_sizes()
         sizes_by_name: dict[str, set[int]] = {}
         for (pkg_name, _arch), size in manager_sizes.items():
@@ -350,7 +377,7 @@ def collect_apps(dirs: list[Path] | None = None) -> list[AppEntry]:
             return next(iter(matches)) if matches and len(matches) == 1 else None
 
         for entry in by_id.values():
-            if entry.source == "System" and entry._owner_packages:
+            if entry._owner_packages:
                 known = [v for v in (_owner_size(o)
                                      for o in entry._owner_packages)
                          if v is not None]
@@ -916,6 +943,11 @@ class UninstallAction:
     command: tuple[str, ...]
     summary: str  # multi-line confirmation text
     follow_up_command: tuple[str, ...] | None = None  # run only on success
+    # Optional prominent warning shown as its own bold label in the
+    # confirmation dialog (kept out of ``summary`` so it cannot be
+    # lost in that wall of text), e.g. a shadowed local override
+    # file that the package transaction will not remove.
+    warning: str | None = None
 
 
 @lru_cache(maxsize=1024)
@@ -968,7 +1000,8 @@ def _with_pkexec(command: list[str]) -> tuple[str, ...]:
 
 def _build_apt_action(title: str, targets: list[tuple[str, str]], *,
                       purge: bool, auto_remove: bool,
-                      detail_lines: tuple[str, ...] = ()) -> UninstallAction:
+                      detail_lines: tuple[str, ...] = (),
+                      warning: str | None = None) -> UninstallAction:
     if shutil.which("apt-get") is None:
         raise UnsupportedUninstallError("apt-get is not available.")
     specs = []
@@ -1002,7 +1035,7 @@ def _build_apt_action(title: str, targets: list[tuple[str, str]], *,
         scope_label="system — affects all users on this machine",
         requires_auth=True,
         command=_with_pkexec(command),
-        summary="\n".join(summary_lines))
+        summary="\n".join(summary_lines), warning=warning)
 
 
 def _build_flatpak_action(entry: AppEntry, *, delete_data: bool,
@@ -1052,28 +1085,36 @@ def build_app_uninstall_action(entry: AppEntry, *, purge: bool = False,
     """Build the uninstall action for an application entry.
 
     Raises :class:`UnsupportedUninstallError` for sources with no safe
-    package-manager transaction (Local, Snap) and
-    :class:`EssentialPackageError` when the owning apt package is
-    Essential.
+    package-manager transaction (Local, Snap -- unless they shadow a
+    dpkg-owned System entry, in which case the owning apt package is
+    the transaction) and :class:`EssentialPackageError` when the
+    owning apt package is Essential.
     """
     if entry.source == "Flatpak":
         return _build_flatpak_action(entry, delete_data=delete_data,
                                      remove_unused=remove_unused)
-    if entry.source == "System":
+    if entry.source == "System" or entry._owner_packages:
         if not entry._owner_packages:
             raise UnsupportedUninstallError(
                 f"{entry.name} is not owned by any apt package, so "
                 "AppList has no package transaction to undo.\n"
                 "It may have been installed manually (e.g. copied to "
                 "/usr/local/share/applications).")
+        detail_lines = [
+            f"Installed: {_fmt_date(entry.install_date, entry.install_approx)}"
+            f" · Updated: {_fmt_date(entry.update_date)}",
+            "Uninstalling the owning apt package(s) removes every "
+            "file they provide, not just this app's menu entry.",
+        ]
+        warning = None
+        if entry._shadows_system:
+            warning = (f"Your local override at {entry.path} is not "
+                       "removed by this; delete it manually or a "
+                       "broken menu entry will remain.")
         return _build_apt_action(
             entry.name, list(entry._owner_packages), purge=purge,
             auto_remove=auto_remove,
-            detail_lines=(
-                f"Installed: {_fmt_date(entry.install_date, entry.install_approx)}"
-                f" · Updated: {_fmt_date(entry.update_date)}",
-                "Uninstalling the owning apt package(s) removes every "
-                "file they provide, not just this app's menu entry."))
+            detail_lines=tuple(detail_lines), warning=warning)
     raise UnsupportedUninstallError(
         f"{entry.source} apps cannot be uninstalled from AppList: "
         "they are not managed by apt or Flatpak's transaction history.")
@@ -1126,14 +1167,21 @@ def _uninstall_eligibility(entry, is_app: bool) -> tuple[bool, str]:
                            "users on this machine")
             return True, (f"Uninstall {entry.name} "
                           f"({scope_label.split(' —')[0]})")
-        if entry.source == "System":
-            if not entry._owner_packages:
-                return False, (
-                    f"{entry.name} is not owned by any apt package, so "
-                    "AppList has no package transaction to undo.\n"
-                    "It may have been installed manually (e.g. copied to "
-                    "/usr/local/share/applications).")
+        if entry._owner_packages:
+            # Includes Local/Snap entries shadowing a dpkg-owned
+            # System entry (owners copied during collection).
             return True, f"Uninstall {entry.name} (system)"
+        if entry.source == "System":
+            return False, (
+                f"{entry.name} is not owned by any apt package, so "
+                "AppList has no package transaction to undo.\n"
+                "It may have been installed manually (e.g. copied to "
+                "/usr/local/share/applications).")
+        if entry._shadows_system:
+            return False, (
+                f"{entry.name} overrides a system app that is not "
+                "owned by any apt package, so AppList has no package "
+                "transaction to undo.")
         return False, (f"{entry.source} apps cannot be uninstalled "
                        "from AppList: they are not managed by apt or "
                        "Flatpak's transaction history.")
@@ -1925,6 +1973,18 @@ class AppListWindow(_WindowBase):
         summary.set_line_wrap(True)
         summary.set_xalign(0.0)
         content.pack_start(summary, False, False, 0)
+
+        if action.warning:
+            # Prominent standalone warning (not buried in the summary
+            # text above), placed before the options so it is read
+            # before any choice is made.
+            override_warning = Gtk.Label()
+            override_warning.set_markup(
+                "<b>Warning: "
+                f"{GLib.markup_escape_text(action.warning)}</b>")
+            override_warning.set_line_wrap(True)
+            override_warning.set_xalign(0.0)
+            content.pack_start(override_warning, False, False, 0)
 
         options_label = Gtk.Label()
         options_label.set_markup("<b>Options</b>")
