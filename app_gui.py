@@ -20,14 +20,18 @@ Installed and Updated dates are shown separately. For apt packages --
 and for system applications, via their owning dpkg package -- both
 come from ``/var/log/dpkg.log`` (first ``install`` line vs. last
 ``install``/``upgrade`` line; monthly log rotations are included).
-Packages installed before the retained logs begin show "≤" plus the
-earliest retained log date, since their exact install date is no
-longer recorded anywhere. (A system app's own ``.desktop`` file time
-is *not* used: dpkg preserves the timestamp baked into the .deb when
-it was built, which can be years before installation.) Flatpak apps
-use ``flatpak history`` (first vs. last deploy). Snap, local, pacman
-and rpm entries fall back to a single file/transaction time shown
-for both dates.
+A ``remove``/``purge`` line ends the current installation, so a
+package removed and later reinstalled shows the reinstall as its
+Installed date (the same epoch reset applies to Flatpak via
+``flatpak history``'s ``uninstall`` rows). Packages installed before
+the retained logs begin show "≤" plus the earliest retained log date,
+since their exact install date is no longer recorded anywhere. (A
+system app's own ``.desktop`` file time is *not* used: dpkg preserves
+the timestamp baked into the .deb when it was built, which can be
+years before installation.) Flatpak apps use ``flatpak history``
+(first vs. last deploy of the current installation, per installation
+scope). Snap, local, pacman and rpm entries fall back to a single
+file/transaction time shown for both dates.
 
 Note: GUI searching uses a Gtk.TreeModelFilter over each list store;
 typing only refilters the existing rows (~20ms for ~2000 packages,
@@ -388,12 +392,18 @@ def collect_apps(dirs: list[Path] | None = None) -> list[AppEntry]:
         _set_both_dates(by_id[Path(path_str).name], inst_dt, upd_dt, approx)
 
     # Flatpak records every deploy in its history, so install and
-    # update dates are exact there too.
+    # update dates are exact there too. History is per installation
+    # scope and an uninstall starts a new epoch (see
+    # _parse_flatpak_history), so a reinstalled app shows its current
+    # installation rather than the removed one.
     if any(e.source == "Flatpak" for e in by_id.values()):
         history = _parse_flatpak_history()
         for entry in by_id.values():
-            if entry.source == "Flatpak" and entry.app_id in history:
-                inst_dt, upd_dt = history[entry.app_id]
+            if entry.source != "Flatpak":
+                continue
+            scope_history = history.get(entry._flatpak_scope or "", {})
+            if entry.app_id in scope_history:
+                inst_dt, upd_dt = scope_history[entry.app_id]
                 _set_both_dates(entry, inst_dt, upd_dt)
     return list(by_id.values())
 
@@ -442,11 +452,11 @@ def _dpkg_list_dt(name: str, arch: str = "",
 
 # One regex for a dpkg.log line: timestamp groups 1-6, then optionally
 # the action (group 7) and package token (group 8) of an
-# install/upgrade line. Any timestamped line still counts towards the
-# retained-logs window even when groups 7/8 are absent.
+# install/upgrade/remove/purge line. Any timestamped line still counts
+# towards the retained-logs window even when groups 7/8 are absent.
 _DPKG_LINE_RE = re.compile(
     r"^(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2}) "
-    r"(?:(install|upgrade) (\S+))?")
+    r"(?:(install|upgrade|remove|purge) (\S+))?")
 _ARCH_RE = re.compile(r"[a-z0-9-]+")
 
 
@@ -459,10 +469,14 @@ def _parse_dpkg_log(log_dir: Path = Path("/var/log")):
     """Parse dpkg.log and its rotations (oldest retained first).
 
     Returns ``(per_package, earliest)`` where per_package maps
-    ``(name, arch)`` to ``(first_install_dt, last_transaction_dt)``
-    (either may be None) and earliest is the oldest transaction
-    datetime present in the retained logs, or None if there are none.
-    Log timestamps are local time; they are interpreted as such.
+    ``(name, arch)`` to ``(first_install_dt, last_transaction_dt)`` of
+    the package's *current* installation (either may be None) and
+    earliest is the oldest transaction datetime present in the retained
+    logs, or None if there are none. A ``remove``/``purge`` line ends
+    the current installation: any later ``install`` starts a fresh
+    epoch, so a reinstalled package reports the reinstall as its
+    install date rather than the removed installation. Log timestamps
+    are local time; they are interpreted as such.
     """
     per_package: dict[tuple[str, str], tuple[datetime | None, datetime | None]] = {}
     earliest: datetime | None = None
@@ -484,7 +498,11 @@ def _parse_dpkg_log(log_dir: Path = Path("/var/log")):
             for line in fh:
                 # Any timestamped line counts towards the retained-logs
                 # window (used as the install-date bound for pre-log
-                # packages); only install/upgrade lines update packages.
+                # packages); only install/upgrade/remove/purge lines
+                # update packages. Files are oldest-rotation first and
+                # lines are chronological, so a remove/purge simply
+                # drops the current epoch and a later install starts a
+                # new one.
                 # The timestamp fields are fixed-width digits, so build
                 # the datetime from int() groups -- strptime() per line
                 # (with its per-call locale lookups) dominated the parse.
@@ -507,14 +525,19 @@ def _parse_dpkg_log(log_dir: Path = Path("/var/log")):
                 name, sep, arch = token.rpartition(":")
                 if not sep or not _ARCH_RE.fullmatch(arch):
                     name, arch = token, ""
-                first_install, last_txn = per_package.get(
-                    (name, arch), (None, None))
+                key = (name, arch)
+                if action in ("remove", "purge"):
+                    # End of the current installation (a following
+                    # purge after remove is a harmless no-op).
+                    per_package.pop(key, None)
+                    continue
+                first_install, last_txn = per_package.get(key, (None, None))
                 if action == "install" and (
                         first_install is None or dt < first_install):
                     first_install = dt
                 if last_txn is None or dt > last_txn:
                     last_txn = dt
-                per_package[(name, arch)] = (first_install, last_txn)
+                per_package[key] = (first_install, last_txn)
     return per_package, earliest
 
 
@@ -537,12 +560,13 @@ def _package_dates(name: str, arch: str, info_dir: Path,
                    *, by_name: dict[str, list] | None = None):
     """(install_dt, update_dt, install_is_upper_bound) for a dpkg package.
 
-    Exact when the package was installed within the retained dpkg
-    logs. Packages that predate those logs (e.g. shipped with the OS)
-    have no install line, so their install date is bounded above by
-    the earliest retained log entry. Packages with no log entries at
-    all have not been touched since they landed here, so their
-    .list file time serves as both dates.
+    Exact when the package's current installation began within the
+    retained dpkg logs (a remove/purge before it does not affect the
+    date: a reinstall is exact). Packages that predate those logs
+    (e.g. shipped with the OS) have no install line, so their install
+    date is bounded above by the earliest retained log entry. Packages
+    with no log entries at all have not been touched since they landed
+    here, so their .list file time serves as both dates.
     """
     list_dt = _dpkg_list_dt(name, arch, info_dir)
     entry = log_map.get((name, arch))
@@ -565,60 +589,115 @@ def _package_dates(name: str, arch: str, info_dir: Path,
     return list_dt, updated, True
 
 
-def _parse_flatpak_history() -> dict[str, tuple[datetime, datetime]]:
-    """Map Flatpak app IDs to (first_deploy, last_deploy) datetimes.
+def _flatpak_history_dt(stamp: str, now_local: datetime,
+                        local_tz) -> datetime | None:
+    """Parse a year-less ``flatpak history`` time (e.g. ``Dec 19 23:41:17``).
 
     ``flatpak history`` prints no year, so the current year is assumed,
-    shifted back a year for entries that would otherwise be in the future.
+    shifted back a year for entries that would otherwise be in the
+    future. Feb 29 in a non-leap current year uses the most recent leap
+    year not after today. Returns None for an unparseable stamp.
     """
+    try:
+        naive = datetime.strptime(f"{stamp} {now_local.year}",
+                                  "%b %d %H:%M:%S %Y")
+    except ValueError:
+        # Feb 29 in a non-leap current year: use the most
+        # recent leap year not after today.
+        try:
+            naive = datetime.strptime(f"{stamp} 2000",
+                                      "%b %d %H:%M:%S %Y")
+        except ValueError:
+            return None
+        year = now_local.year
+        while not calendar.isleap(year):
+            year -= 1
+        naive = naive.replace(year=year)
+    dt = naive.replace(tzinfo=local_tz)
+    if dt > now_local:
+        try:
+            dt = dt.replace(year=dt.year - 1)
+        except ValueError:  # Feb 29 -> previous year has no Feb 29
+            dt = dt.replace(year=dt.year - 1, day=28)
+    return dt
+
+
+def _parse_flatpak_history_text(
+        out: str, now_local: datetime | None = None,
+) -> dict[str, tuple[datetime, datetime]]:
+    """Parse one installation's history into app ID -> (first, last) deploy.
+
+    Expects the output of
+    ``flatpak history --columns=time,change,ref,installation`` (tab-
+    separated; change is ``deploy install``, ``deploy update`` or
+    ``uninstall``; ref is ``app/<id>/<arch>/<branch>``).
+
+    Rows are oldest first (flatpak history's default order). An
+    ``uninstall`` row drops the app's current epoch, so a reinstall
+    starts a fresh first deploy instead of inheriting the dates of the
+    removed installation. Runtime refs are ignored.
+    """
+    if now_local is None:
+        now_local = datetime.now().astimezone()
+    local_tz = now_local.tzinfo or _local_tz()
+    apps: dict[str, tuple[datetime, datetime]] = {}
+    for line in out.splitlines():
+        parts = line.split("\t")
+        if len(parts) < 3:
+            continue
+        stamp = parts[0].strip()
+        change = parts[1].strip()
+        ref = parts[2].strip()
+        ref_parts = ref.split("/")
+        if len(ref_parts) < 4 or ref_parts[0] != "app":
+            continue  # runtime refs and malformed rows
+        app_id = ref_parts[1]
+        if change == "uninstall":
+            apps.pop(app_id, None)
+            continue
+        if change not in ("deploy install", "deploy update"):
+            continue
+        dt = _flatpak_history_dt(stamp, now_local, local_tz)
+        if dt is None:
+            continue
+        if app_id in apps:
+            first, last = apps[app_id]
+            apps[app_id] = (min(first, dt), max(last, dt))
+        else:
+            # First deploy seen for this epoch (a deploy update with no
+            # earlier install row in history keeps the previous
+            # first-seen behaviour).
+            apps[app_id] = (dt, dt)
+    return apps
+
+
+def _parse_flatpak_history() -> dict[str, dict[str, tuple[datetime, datetime]]]:
+    """Map installation scope ("system"/"user") -> app ID ->
+    (first_deploy, last_deploy) of the app's current installation.
+
+    Each installation's history is parsed separately: the same app can
+    be installed in both scopes with different dates, and the caller
+    picks the history matching the app's scope. An ``uninstall`` drops
+    the app's earlier epoch within that scope (see
+    :func:`_parse_flatpak_history_text`).
+    """
+    history: dict[str, dict[str, tuple[datetime, datetime]]] = {
+        "system": {}, "user": {}}
     if shutil.which("flatpak") is None:
-        return {}
-    local_tz = _local_tz()
+        return history
     now_local = datetime.now().astimezone()
-    result: dict[str, tuple[datetime, datetime]] = {}
-    for installation in ("--system", "--user"):
+    for scope in ("system", "user"):
         try:
             out = subprocess.run(
-                ["flatpak", "history", installation],
+                ["flatpak", "history", f"--{scope}",
+                 "--columns=time,change,ref,installation"],
                 capture_output=True, text=True, timeout=60, check=False,
                 env={**os.environ, "LC_ALL": "C"},
             ).stdout
         except (OSError, subprocess.TimeoutExpired):
             continue
-        for line in out.splitlines():
-            parts = line.split()
-            if len(parts) < 6 or parts[3] != "deploy" \
-                    or parts[4] not in ("install", "update"):
-                continue
-            stamp = " ".join(parts[:3])
-            try:
-                naive = datetime.strptime(f"{stamp} {now_local.year}",
-                                          "%b %d %H:%M:%S %Y")
-            except ValueError:
-                # Feb 29 in a non-leap current year: use the most
-                # recent leap year not after today.
-                try:
-                    naive = datetime.strptime(f"{stamp} 2000",
-                                              "%b %d %H:%M:%S %Y")
-                except ValueError:
-                    continue
-                year = now_local.year
-                while not calendar.isleap(year):
-                    year -= 1
-                naive = naive.replace(year=year)
-            dt = naive.replace(tzinfo=local_tz)
-            if dt > now_local:
-                try:
-                    dt = dt.replace(year=dt.year - 1)
-                except ValueError:  # Feb 29 -> previous year has no Feb 29
-                    dt = dt.replace(year=dt.year - 1, day=28)
-            ref = parts[5]
-            if ref in result:
-                first, last = result[ref]
-                result[ref] = (min(first, dt), max(last, dt))
-            else:
-                result[ref] = (dt, dt)
-    return result
+        history[scope] = _parse_flatpak_history_text(out, now_local)
+    return history
 
 
 def _dpkg_owners_for_paths(

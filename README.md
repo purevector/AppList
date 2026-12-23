@@ -83,7 +83,10 @@ transaction history where available:
 
 - **APT packages:** parsed from `/var/log/dpkg.log` and its monthly
   rotations (about a year is retained). Installed = first `install`
-  transaction; Updated = last `install`/`upgrade` transaction.
+  transaction of the current installation; Updated = last
+  `install`/`upgrade` transaction. A `remove`/`purge` ends that
+  installation, so a package that is removed and later reinstalled
+  shows the reinstall as its Installed date.
   Packages that shipped with the OS (or predate the retained logs)
   have no install line, so Installed shows `≤` plus the earliest
   retained log date — an upper bound, since the exact date is no
@@ -97,7 +100,9 @@ transaction history where available:
   inherit both dates from their owning dpkg package — *not* the
   `.desktop` file's own timestamp, which dpkg preserves from when
   the `.deb` was built and can predate the OS installation by years.
-  Flatpak apps use `flatpak history` (first vs. last deploy).
+  Flatpak apps use `flatpak history` (first vs. last deploy of the
+  current installation, per installation scope; an `uninstall` resets
+  it, so a reinstalled app shows the reinstall date).
   Snap and local apps have no transaction history, so both dates
   fall back to the `.desktop` file time.
 - **pacman / rpm packages:** no separate history is parsed; the
