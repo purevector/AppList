@@ -1,52 +1,24 @@
 #!/usr/bin/env python3
 """Installed Apps by Date -- applications and apt packages, by date.
 
-Single-file app with a graphical interface and a command-line mode:
+Run with no arguments for the GTK 3 GUI: an "Applications" tab (visible
+apps incl. Flatpak/Snap; double-click to launch) and a package tab
+(apt/dpkg, or pacman/rpm; double-click for details). Click column
+headers to sort; Installed and Updated are shown separately. Uninstall
+is available for Flatpak apps, apt packages, and System apps via their
+owning apt package; Essential dpkg packages are refused. Any argument
+switches to CLI mode (see ``--help``).
 
-* Run with no arguments for the GUI: an "Applications" tab (visible
-  apps incl. Flatpak/Snap, double-click to launch) and an "APT
-  Packages" tab (every apt/dpkg package; pacman/rpm where present,
-  double-click for details). Click column headers to sort -- Installed
-  defaults to newest first; Installed and Updated are shown separately.
-  Apps (Flatpak, and System apps via their owning apt package) and apt
-  packages can also be uninstalled from the GUI, after a confirmation
-  that previews exactly what will be removed; Essential dpkg packages
-  are refused. Local, Snap, pacman and rpm entries cannot be
-  uninstalled from here.
-* Pass any option for terminal output (see ``--help``): ``--packages``
-  lists apt packages instead of applications, ``--gui`` forces the GUI.
+Dates: apt packages (and System apps, via their owning package) use
+``/var/log/dpkg.log`` -- first install vs. last install/upgrade of the
+current installation (remove/purge resets it); packages older than the
+retained logs show "≤" plus the earliest log date. Flatpak apps use
+``flatpak history`` (first vs. last deploy of the current installation,
+per installation scope; uninstall resets it). Snap, local, pacman and
+rpm entries fall back to one file or install timestamp for both dates.
 
-Installed and Updated dates are shown separately. For apt packages --
-and for system applications, via their owning dpkg package -- both
-come from ``/var/log/dpkg.log`` (first ``install`` line vs. last
-``install``/``upgrade`` line; monthly log rotations are included).
-A ``remove``/``purge`` line ends the current installation, so a
-package removed and later reinstalled shows the reinstall as its
-Installed date (the same epoch reset applies to Flatpak via
-``flatpak history``'s ``uninstall`` rows). Packages installed before
-the retained logs begin show "≤" plus the earliest retained log date,
-since their exact install date is no longer recorded anywhere. (A
-system app's own ``.desktop`` file time is *not* used: dpkg preserves
-the timestamp baked into the .deb when it was built, which can be
-years before installation.) Flatpak apps use ``flatpak history``
-(first vs. last deploy of the current installation, per installation
-scope). Snap, local, pacman and rpm entries fall back to a single
-file/transaction time shown for both dates.
-
-Note: GUI searching uses a Gtk.TreeModelFilter over each list store;
-typing only refilters the existing rows (~20ms for ~2000 packages,
-debounced per typing pause). Rebuilding the stores per keystroke
-cost ~0.2s each, which made the search box freeze while typing.
-The filter model is not Gtk.TreeSortable, so column-header clicks
-sort the child list store instead (the filter preserves child order)
-and the sort indicator is maintained manually. (Wrapping the filter
-in a Gtk.TreeModelSort was tried first, but that combination crashed
-intermittently on this GTK/PyGObject build.)
-
-The CLI needs only the standard library. The GUI additionally needs
-GTK 3 via PyGObject (``python3-gi``, pre-installed on Linux
-Mint/Ubuntu); it is imported optionally so the CLI still works
-without it.
+The CLI needs only the standard library; the GUI additionally needs
+GTK 3 via PyGObject (``python3-gi``), imported optionally.
 """
 
 from __future__ import annotations
@@ -93,21 +65,17 @@ class AppEntry:
     icon: str = ""  # Icon= value from the .desktop file (name or path)
     install_date: str | None = None  # first recorded install (ISO date)
     update_date: str | None = None  # last install/upgrade (ISO date)
-    # True when install_date is only an upper bound (installed before
-    # the retained dpkg logs begin); displayed with a "≤" prefix.
-    install_approx: bool = False
+    install_approx: bool = False  # install_date is a "≤" upper bound
     size_bytes: int | None = None  # installed size (manager-reported)
 
-    # Filled in during collection for uninstall support; excluded from
-    # JSON output, like the sort keys below.
+    # Filled in during collection; not part of JSON output.
     _flatpak_scope: str | None = None  # "user" | "system" (Flatpak apps)
     _owner_packages: tuple[tuple[str, str], ...] = ()  # dpkg owners (name, arch)
-    # True when this (non-System) entry shadows a System .desktop file
-    # of the same name, so _owner_packages/dates/size above were copied
-    # from that system file's dpkg owner (see collect_apps).
+    # True when this non-System entry shadows a System .desktop of the
+    # same name; owners/dates/size were copied from that file's dpkg owner.
     _shadows_system: bool = False
 
-    # sort keys filled in during collection; excluded from JSON output
+    # Sort keys filled in during collection; not part of JSON output.
     _dt: datetime | None = None  # update datetime
     _install_dt: datetime | None = None  # install datetime
 
@@ -195,10 +163,8 @@ def _set_both_dates(entry, install_dt, update_dt, approx: bool = False) -> None:
 # ---------------------------------------------------------------------------
 
 def desktop_dirs() -> list[Path]:
-    """Application directories, lowest precedence first.
-
-    Later entries override earlier ones with the same file name, per
-    the XDG basedir spec (a user install shadows a system one).
+    """Application directories, lowest precedence first (later dirs shadow
+    earlier ones with the same file name, per the XDG basedir spec).
     """
     dirs: list[Path] = []
 
@@ -289,7 +255,7 @@ def collect_apps(dirs: list[Path] | None = None) -> list[AppEntry]:
     home = Path.home()
     by_id: dict[str, AppEntry] = {}  # later (higher-precedence) dirs win
     # Highest-precedence System entry per file name, kept even when a
-    # later Local/Flatpak/Snap entry shadows it (see below).
+    # higher-precedence Local/Flatpak/Snap entry shadows it (see below).
     shadowed_system_by_name: dict[str, AppEntry] = {}
 
     for directory in dirs:
@@ -314,38 +280,32 @@ def collect_apps(dirs: list[Path] | None = None) -> list[AppEntry]:
                 path=str(path),
                 icon=meta.get("Icon", ""),
             )
-            # Default: locally generated files (Flatpak/Snap/local, and
-            # system files with no dpkg owner) have no separate install
-            # record, so install == update == file time. The overrides
-            # below refine this where transaction logs exist.
+            # Default: locally generated files (Flatpak/Snap/local and
+            # unowned system files) have no install record: use file time.
             _set_both_dates(entry, dt, dt)
             if entry.source == "System":
                 shadowed_system_by_name[path.name] = entry
             by_id[path.name] = entry
 
-    # Record each Flatpak app's installation scope (needed to uninstall
-    # from the right installation) ...
+    # Flatpak apps need their installation scope to uninstall and to
+    # pick the right history.
     for entry in by_id.values():
         if entry.source == "Flatpak":
             entry._flatpak_scope = _flatpak_scope_for_path(Path(entry.path), home)
 
-    # A user-local .desktop file (e.g. a copy of firefox.desktop with
-    # a tweaked Exec=) shadows the system one of the same name. Keep
-    # the winning entry for launching, but enrich it from the shadowed
-    # system file's dpkg owner below: dates, size and uninstall then
-    # follow the package that actually provides the app.
+    # A user-local .desktop file (e.g. a tweaked copy of firefox.desktop)
+    # shadows the System file of the same name. Keep the local file for
+    # launching, but give it the shadowed System entry's dpkg owner:
+    # dates, size and uninstall then follow the owning package.
     for filename, system_entry in shadowed_system_by_name.items():
         winner = by_id.get(filename)
         if winner is not None and winner is not system_entry \
                 and winner.source != "System":
             winner._shadows_system = True
 
-    # System (.desktop) files shipped in a .deb keep the timestamp from
-    # when the package was *built*, not when it was installed here --
-    # it can predate this OS installation by years. For dpkg-owned
-    # files, use the owning package's install/update date instead
-    # (the same date shown for that package in the APT tab), and keep
-    # the owner package(s) themselves for uninstall support.
+    # System .desktop files in a .deb carry the package's *build*
+    # timestamp (can predate installation by years), so use the owning
+    # package's install/update dates and keep the owners for uninstall.
     system_paths = [Path(e.path) for e in by_id.values()
                     if e.source == "System"]
     _seen_system_paths = set(system_paths)
@@ -359,9 +319,8 @@ def collect_apps(dirs: list[Path] | None = None) -> list[AppEntry]:
     owners_by_path = _dpkg_owners_for_paths(system_paths)
     for path_str, owners in owners_by_path.items():
         by_id[Path(path_str).name]._owner_packages = owners
-    # Only pay for the sizes query when an app actually has a
-    # dpkg owner to size from; indexed by name once for the fallback
-    # below instead of scanning the whole size map per owner.
+    # Only query sizes when some app has a dpkg owner; index the shared
+    # size map by name once for the arch-less fallback below.
     if any(e._owner_packages for e in by_id.values()):
         manager_sizes = _dpkg_manager_sizes()
         sizes_by_name: dict[str, set[int]] = {}
@@ -370,8 +329,7 @@ def collect_apps(dirs: list[Path] | None = None) -> list[AppEntry]:
 
         def _owner_size(owner):
             # dpkg-query -S omits the arch when only one variant is
-            # installed ("blueman" vs "blueman:amd64"); fall back to
-            # the unique installed variant with that name.
+            # installed; fall back to that unique installed variant.
             if owner in manager_sizes:
                 return manager_sizes[owner]
             name, arch = owner
@@ -391,11 +349,8 @@ def collect_apps(dirs: list[Path] | None = None) -> list[AppEntry]:
             _dpkg_owner_dates(system_paths, owners_by_path=owners_by_path).items():
         _set_both_dates(by_id[Path(path_str).name], inst_dt, upd_dt, approx)
 
-    # Flatpak records every deploy in its history, so install and
-    # update dates are exact there too. History is per installation
-    # scope and an uninstall starts a new epoch (see
-    # _parse_flatpak_history), so a reinstalled app shows its current
-    # installation rather than the removed one.
+    # Flatpak history gives exact current-installation dates per scope
+    # (an uninstall resets the epoch; see _parse_flatpak_history).
     if any(e.source == "Flatpak" for e in by_id.values()):
         history = _parse_flatpak_history()
         for entry in by_id.values():
@@ -414,11 +369,9 @@ def collect_apps(dirs: list[Path] | None = None) -> list[AppEntry]:
 
 @lru_cache(maxsize=4)
 def _dpkg_list_mtimes(info_dir: Path) -> dict[str, datetime]:
-    """Map of ``<package>.list`` file name -> mtime for an info dir.
+    """Map ``<package>.list`` file name -> mtime for an info dir.
 
-    One directory scan instead of one or two ``stat()`` calls per
-    package (thousands of packages). Cached; callers that reload
-    clear it alongside the dpkg-log cache.
+    One cached directory scan instead of a stat() per package.
     """
     mtimes: dict[str, datetime] = {}
     try:
@@ -451,9 +404,8 @@ def _dpkg_list_dt(name: str, arch: str = "",
 
 
 # One regex for a dpkg.log line: timestamp groups 1-6, then optionally
-# the action (group 7) and package token (group 8) of an
-# install/upgrade/remove/purge line. Any timestamped line still counts
-# towards the retained-logs window even when groups 7/8 are absent.
+# action (group 7) and package token (group 8). Timestamped lines
+# without an action still count towards the retained-logs window.
 _DPKG_LINE_RE = re.compile(
     r"^(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2}) "
     r"(?:(install|upgrade|remove|purge) (\S+))?")
@@ -466,17 +418,12 @@ def _local_tz():
 
 @lru_cache(maxsize=4)
 def _parse_dpkg_log(log_dir: Path = Path("/var/log")):
-    """Parse dpkg.log and its rotations (oldest retained first).
+    """Parse dpkg.log and its rotations (oldest first).
 
-    Returns ``(per_package, earliest)`` where per_package maps
-    ``(name, arch)`` to ``(first_install_dt, last_transaction_dt)`` of
-    the package's *current* installation (either may be None) and
-    earliest is the oldest transaction datetime present in the retained
-    logs, or None if there are none. A ``remove``/``purge`` line ends
-    the current installation: any later ``install`` starts a fresh
-    epoch, so a reinstalled package reports the reinstall as its
-    install date rather than the removed installation. Log timestamps
-    are local time; they are interpreted as such.
+    Maps ``(name, arch)`` to ``(first_install_dt, last_transaction_dt)``
+    of the package's current installation: a remove/purge ends that
+    epoch, so a later install starts fresh. Also returns the oldest
+    timestamped entry seen, or None. Timestamps are local time.
     """
     per_package: dict[tuple[str, str], tuple[datetime | None, datetime | None]] = {}
     earliest: datetime | None = None
@@ -496,16 +443,11 @@ def _parse_dpkg_log(log_dir: Path = Path("/var/log")):
             continue
         with fh:
             for line in fh:
-                # Any timestamped line counts towards the retained-logs
-                # window (used as the install-date bound for pre-log
-                # packages); only install/upgrade/remove/purge lines
-                # update packages. Files are oldest-rotation first and
-                # lines are chronological, so a remove/purge simply
-                # drops the current epoch and a later install starts a
-                # new one.
-                # The timestamp fields are fixed-width digits, so build
-                # the datetime from int() groups -- strptime() per line
-                # (with its per-call locale lookups) dominated the parse.
+                # Any timestamped line extends the retained-logs window;
+                # only install/upgrade/remove/purge lines update packages.
+                # Files are oldest first: remove/purge drops the epoch,
+                # a later install starts a new one. Fixed-width digits:
+                # int() groups are much faster than strptime() here.
                 match = _DPKG_LINE_RE.match(line)
                 if not match:
                     continue
@@ -527,8 +469,8 @@ def _parse_dpkg_log(log_dir: Path = Path("/var/log")):
                     name, arch = token, ""
                 key = (name, arch)
                 if action in ("remove", "purge"):
-                    # End of the current installation (a following
-                    # purge after remove is a harmless no-op).
+                    # End of the current epoch (purge after remove is a
+                    # no-op).
                     per_package.pop(key, None)
                     continue
                 first_install, last_txn = per_package.get(key, (None, None))
@@ -544,10 +486,8 @@ def _parse_dpkg_log(log_dir: Path = Path("/var/log")):
 def _index_by_name(log_map: dict) -> dict[str, list]:
     """Map package name -> its ``log_map`` values across all arches.
 
-    Built once per collection so the arch-fallback in
-    :func:`_package_dates` is a dict lookup instead of a scan of the
-    whole log map for every package that misses its exact arch
-    (the common case: most packages have no arch-suffixed log line).
+    Built once so the arch fallback in :func:`_package_dates` is a dict
+    lookup rather than a scan of the whole log map per package.
     """
     by_name: dict[str, list] = {}
     for (pkg_name, _arch), value in log_map.items():
@@ -560,13 +500,10 @@ def _package_dates(name: str, arch: str, info_dir: Path,
                    *, by_name: dict[str, list] | None = None):
     """(install_dt, update_dt, install_is_upper_bound) for a dpkg package.
 
-    Exact when the package's current installation began within the
-    retained dpkg logs (a remove/purge before it does not affect the
-    date: a reinstall is exact). Packages that predate those logs
-    (e.g. shipped with the OS) have no install line, so their install
-    date is bounded above by the earliest retained log entry. Packages
-    with no log entries at all have not been touched since they landed
-    here, so their .list file time serves as both dates.
+    Exact when the current installation began within the retained logs
+    (a remove/purge does not affect it). Pre-log packages bound the
+    install date by the earliest retained log entry; packages with no
+    log entries at all fall back to their .list mtime for both dates.
     """
     list_dt = _dpkg_list_dt(name, arch, info_dir)
     entry = log_map.get((name, arch))
@@ -593,17 +530,15 @@ def _flatpak_history_dt(stamp: str, now_local: datetime,
                         local_tz) -> datetime | None:
     """Parse a year-less ``flatpak history`` time (e.g. ``Dec 19 23:41:17``).
 
-    ``flatpak history`` prints no year, so the current year is assumed,
-    shifted back a year for entries that would otherwise be in the
-    future. Feb 29 in a non-leap current year uses the most recent leap
-    year not after today. Returns None for an unparseable stamp.
+    Assumes the current year (shifted back a year if that would be in
+    the future); Feb 29 uses the latest leap year not after today.
+    Returns None for an unparseable stamp.
     """
     try:
         naive = datetime.strptime(f"{stamp} {now_local.year}",
                                   "%b %d %H:%M:%S %Y")
     except ValueError:
-        # Feb 29 in a non-leap current year: use the most
-        # recent leap year not after today.
+        # Feb 29 in a non-leap current year.
         try:
             naive = datetime.strptime(f"{stamp} 2000",
                                       "%b %d %H:%M:%S %Y")
@@ -627,15 +562,11 @@ def _parse_flatpak_history_text(
 ) -> dict[str, tuple[datetime, datetime]]:
     """Parse one installation's history into app ID -> (first, last) deploy.
 
-    Expects the output of
-    ``flatpak history --columns=time,change,ref,installation`` (tab-
-    separated; change is ``deploy install``, ``deploy update`` or
-    ``uninstall``; ref is ``app/<id>/<arch>/<branch>``).
-
-    Rows are oldest first (flatpak history's default order). An
-    ``uninstall`` row drops the app's current epoch, so a reinstall
-    starts a fresh first deploy instead of inheriting the dates of the
-    removed installation. Runtime refs are ignored.
+    Expects ``flatpak history --columns=time,change,ref,installation``
+    output (tab-separated; change is ``deploy install``, ``deploy
+    update`` or ``uninstall``; ref is ``app/<id>/<arch>/<branch>``),
+    oldest row first. ``uninstall`` drops the app's epoch so a reinstall
+    starts fresh; runtime refs are ignored.
     """
     if now_local is None:
         now_local = datetime.now().astimezone()
@@ -664,22 +595,18 @@ def _parse_flatpak_history_text(
             first, last = apps[app_id]
             apps[app_id] = (min(first, dt), max(last, dt))
         else:
-            # First deploy seen for this epoch (a deploy update with no
-            # earlier install row in history keeps the previous
-            # first-seen behaviour).
+            # First deploy seen in this epoch (covers an update-only
+            # history).
             apps[app_id] = (dt, dt)
     return apps
 
 
 def _parse_flatpak_history() -> dict[str, dict[str, tuple[datetime, datetime]]]:
     """Map installation scope ("system"/"user") -> app ID ->
-    (first_deploy, last_deploy) of the app's current installation.
+    (first_deploy, last_deploy) of the current installation.
 
-    Each installation's history is parsed separately: the same app can
-    be installed in both scopes with different dates, and the caller
-    picks the history matching the app's scope. An ``uninstall`` drops
-    the app's earlier epoch within that scope (see
-    :func:`_parse_flatpak_history_text`).
+    Each scope's history is parsed separately (an app can be installed
+    in both with different dates); uninstall resets the epoch.
     """
     history: dict[str, dict[str, tuple[datetime, datetime]]] = {
         "system": {}, "user": {}}
@@ -706,9 +633,8 @@ def _dpkg_owners_for_paths(
 ) -> dict[str, tuple[tuple[str, str], ...]]:
     """Map file paths to their dpkg owner package(s) as (name, arch).
 
-    Uses one batched ``dpkg-query -S`` call. Paths with no dpkg owner
-    (e.g. manually dropped into /usr/local/share) are simply absent
-    from the result.
+    Uses one batched ``dpkg-query -S`` call; paths with no owner
+    (e.g. manually dropped into /usr/local/share) are absent.
     """
     if not paths or shutil.which("dpkg-query") is None \
             or not info_dir.is_dir():
@@ -742,8 +668,7 @@ def _dpkg_owner_dates(
 ) -> dict[str, tuple[datetime | None, datetime | None, bool]]:
     """Map file paths to (install, update, install_is_bound) of their owner.
 
-    Callers that also need the owner packages themselves (uninstall)
-    can pass ``owners_by_path`` from :func:`_dpkg_owners_for_paths` to
+    Pass ``owners_by_path`` (from :func:`_dpkg_owners_for_paths`) to
     avoid a second ``dpkg-query -S`` call.
     """
     if owners_by_path is None:
@@ -768,11 +693,9 @@ def _dpkg_owner_dates(
 
 @lru_cache(maxsize=1)
 def _dpkg_installed_rows() -> tuple[tuple[str, str, str, str, str], ...]:
-    """Every ``dpkg-query -W`` row in one call, shared by the package
-    list and the app-size lookup (previously two near-identical
-    queries per GUI reload). Each row is (name, version, arch,
-    status, installed-size KiB). Cached like the dpkg-log parse;
-    cleared on reload.
+    """Every ``dpkg-query -W`` row in one cached call, shared by the
+    package list and the size lookup. Each row is (name, version, arch,
+    status, installed-size KiB); cleared on reload.
     """
     if shutil.which("dpkg-query") is None:
         return ()
@@ -992,12 +915,10 @@ def package_details(entry: PackageEntry) -> str:
 # Uninstall (apt packages / Flatpak apps; GUI only)
 # ---------------------------------------------------------------------------
 #
-# Uninstalling is deliberately split into a pure "builder" step (which
-# entry + options -> exact command, or a refusal) and an execution
-# step, so the risky decisions -- command construction, Essential
-# package refusal, unsupported sources -- are unit-testable without
-# touching the real package databases. Commands are argument arrays
-# (never a shell), and every target name is validated first.
+# Split into a pure builder (entry + options -> command or refusal) and
+# an execution step, so command construction, Essential checks and
+# unsupported sources stay testable without root. Commands are argument
+# arrays (never a shell) and every target name is validated first.
 
 _UNINSTALL_TARGET_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9+._:\-]*$")
 
@@ -1023,9 +944,7 @@ class UninstallAction:
     summary: str  # multi-line confirmation text
     follow_up_command: tuple[str, ...] | None = None  # run only on success
     # Optional prominent warning shown as its own bold label in the
-    # confirmation dialog (kept out of ``summary`` so it cannot be
-    # lost in that wall of text), e.g. a shadowed local override
-    # file that the package transaction will not remove.
+    # confirmation dialog (kept out of ``summary``).
     warning: str | None = None
 
 
@@ -1033,10 +952,8 @@ class UninstallAction:
 def _dpkg_is_essential(spec: str) -> bool:
     """True if dpkg marks ``spec`` ("name[:arch]") as Essential: yes.
 
-    Fails closed: any failure to verify raises
-    :class:`EssentialPackageError` (refusing the uninstall) rather
-    than silently allowing it. A bare multiarch spec can match
-    several variants (one line each), so any ``yes`` line counts.
+    Fails closed: any verification failure raises EssentialPackageError.
+    A bare multiarch spec may yield several lines; any ``yes`` counts.
     """
     if shutil.which("dpkg-query") is None:
         raise EssentialPackageError(
@@ -1163,11 +1080,9 @@ def build_app_uninstall_action(entry: AppEntry, *, purge: bool = False,
                                remove_unused: bool = False) -> UninstallAction:
     """Build the uninstall action for an application entry.
 
-    Raises :class:`UnsupportedUninstallError` for sources with no safe
-    package-manager transaction (Local, Snap -- unless they shadow a
-    dpkg-owned System entry, in which case the owning apt package is
-    the transaction) and :class:`EssentialPackageError` when the
-    owning apt package is Essential.
+    Local/Snap entries are supported only when they shadow a dpkg-owned
+    System entry (owners copied during collection). Raises
+    UnsupportedUninstallError or EssentialPackageError on refusal.
     """
     if entry.source == "Flatpak":
         return _build_flatpak_action(entry, delete_data=delete_data,
@@ -1203,9 +1118,9 @@ def build_package_uninstall_action(entry: PackageEntry, *, purge: bool = False,
                                    auto_remove: bool = False,
                                    delete_data: bool = False,
                                    remove_unused: bool = False) -> UninstallAction:
-    """Build the uninstall action for a package entry (apt only for now).
+    """Build the uninstall action for a package entry (apt only).
 
-    ``delete_data``/``remove_unused`` are accepted (and ignored) so the
+    ``delete_data``/``remove_unused`` are accepted and ignored so the
     GUI can share one options set across engines.
     """
     if entry.source != "apt":
@@ -1225,14 +1140,10 @@ def build_package_uninstall_action(entry: PackageEntry, *, purge: bool = False,
 def _uninstall_eligibility(entry, is_app: bool) -> tuple[bool, str]:
     """(eligible, tooltip) for the Uninstall button, decided cheaply.
 
-    This runs on every selection change, so it must not build a
-    command or spawn subprocesses (no Essential check, no tool
-    availability checks): eligibility is purely a function of the
-    entry's source/owners. The full validation -- Essential refusal
-    included, failing closed -- still happens in the builders when
-    the user actually confirms an uninstall, so an ineligible-at-
-    confirm-time entry (e.g. an Essential package, whose button is
-    now enabled) is refused there with the same message.
+    Runs on every selection change, so it must not build commands or
+    spawn subprocesses: it checks only source/owners. Full validation
+    (including the fail-closed Essential refusal) happens in the
+    builders when the user confirms.
     """
     if is_app:
         if entry.source == "Flatpak":
@@ -1247,8 +1158,7 @@ def _uninstall_eligibility(entry, is_app: bool) -> tuple[bool, str]:
             return True, (f"Uninstall {entry.name} "
                           f"({scope_label.split(' —')[0]})")
         if entry._owner_packages:
-            # Includes Local/Snap entries shadowing a dpkg-owned
-            # System entry (owners copied during collection).
+            # Includes Local/Snap entries shadowing a dpkg-owned System entry.
             return True, f"Uninstall {entry.name} (system)"
         if entry.source == "System":
             return False, (
@@ -1285,15 +1195,12 @@ def _parse_apt_removed_packages(output: str) -> list[str]:
     return removed
 
 
-# apt-get -s is expensive (it loads the full package lists/status and
-# runs the dependency solver: ~1s for a small package, ~10s when the
-# removal would break half the desktop). Cache previews by
-# (targets, auto_remove) -- notably *ignoring* purge, because for
-# installed packages remove and purge delete exactly the same set of
-# packages (purge only differs in config files). Toggling
-# Remove<->Purge in the confirmation dialog is then instant instead
-# of re-running the solver. The cache is cleared when a confirmation
-# dialog opens and after a successful uninstall.
+# apt-get -s is expensive (loads package lists and runs the solver).
+# Cache previews by (targets, auto_remove), ignoring purge: for
+# installed packages remove and purge delete the same set (purge only
+# differs in config files), so toggling Remove/Purge is instant. The
+# cache is cleared per confirmation dialog and after a successful
+# uninstall.
 _APT_PREVIEW_CACHE: dict[tuple[tuple[str, ...], bool], str] = {}
 
 
@@ -1309,8 +1216,7 @@ def _apt_removal_preview_uncached(targets: tuple[str, ...], *,
                                   auto_remove: bool = False) -> str:
     if shutil.which("apt-get") is None:
         return "apt simulation unavailable (apt-get not found)."
-    # Always simulate "remove": as noted above, the removed-package
-    # set is the same for purge.
+    # Always simulate "remove": the removed set is the same for purge.
     cmd = ["apt-get", "-s", "remove", "-y"]
     if auto_remove:
         cmd.append("--auto-remove")
@@ -1335,9 +1241,8 @@ def apt_removal_preview(targets: tuple[str, ...], *, purge: bool = False,
                         auto_remove: bool = False) -> str:
     """Human-readable (cached) preview via ``apt-get -s`` (no root).
 
-    ``purge`` is accepted for call-site clarity but deliberately not
-    part of the cache/simulation key: it does not change which
-    packages are removed.
+    ``purge`` is accepted for call-site clarity but not part of the
+    cache key: it does not change which packages are removed.
     """
     key = (tuple(targets), bool(auto_remove))
     cached = _APT_PREVIEW_CACHE.get(key)
@@ -1351,11 +1256,10 @@ def apt_removal_preview(targets: tuple[str, ...], *, purge: bool = False,
 
 
 def _execute_uninstall(action: UninstallAction, emit_line) -> int:
-    """Run an uninstall action, streaming output lines to ``emit_line``.
+    """Run ``action``, streaming output lines to ``emit_line``.
 
-    Returns the failing command's exit code, or 0 when every command
-    (including any follow-up) succeeded. stdin is /dev/null and no
-    shell is involved, so commands can never block waiting for input.
+    Returns the failing command's exit code, or 0. stdin is /dev/null
+    and no shell is involved, so commands cannot block on input.
     """
     commands = [action.command]
     if action.follow_up_command:
@@ -1380,8 +1284,7 @@ def _execute_uninstall(action: UninstallAction, emit_line) -> int:
     return 0
 
 
-# Gtk is None when PyGObject is missing; the class is then never
-# instantiated (gui_main reports the import error first).
+# Gtk is None without PyGObject; gui_main reports that before any window.
 _WindowBase = Gtk.Window if Gtk is not None else object
 
 
@@ -1401,8 +1304,8 @@ class AppListWindow(_WindowBase):
         self._loading_which: str | None = None
         self._pending_which: str | None = None
         self._packages_loaded = False
-        # Notebook page as last reported by switch-page; get_current_
-        # page() is stale during that signal (and -1 while unrealized).
+        # Notebook page last reported by switch-page (get_current_page()
+        # can be stale or -1).
         self._current_page = 0
         self._icon_cache: dict[str, GdkPixbuf.Pixbuf | None] = {}
         self._search_timeout_id = 0
@@ -1425,8 +1328,7 @@ class AppListWindow(_WindowBase):
         self.search_entry = Gtk.SearchEntry()
         self.search_entry.set_placeholder_text("Search by name or ID…")
         self.search_entry.set_hexpand(True)
-        # "changed" (GtkEntry) rather than "search-changed": the latter
-        # is not emitted for programmatic set_text() calls.
+        # "changed" (not "search-changed") also fires for set_text().
         self.search_entry.connect("changed", self._on_search_changed)
         toolbar.pack_start(self.search_entry, True, True, 0)
 
@@ -1467,8 +1369,8 @@ class AppListWindow(_WindowBase):
         self.launch_btn.connect("clicked", lambda *_: self.launch_selected_app())
         bottom.pack_start(self.launch_btn, False, False, 0)
 
-        # One contextual uninstall button: "Uninstall App" on the
-        # Applications tab, "Remove Package" on the Packages tab.
+        # One contextual button: "Uninstall App" on Applications,
+        # "Remove Package" on Packages.
         self.uninstall_btn = Gtk.Button.new_with_mnemonic("_Uninstall")
         self.uninstall_btn.set_image(Gtk.Image.new_from_icon_name(
             "edit-delete", Gtk.IconSize.BUTTON))
@@ -1494,23 +1396,17 @@ class AppListWindow(_WindowBase):
             renderer.set_property("xalign", align)
         column.pack_start(renderer, True)
         column.add_attribute(renderer, "text", text_col)
-        # NOTE: do not call column.set_sort_column_id() -- the tree's
-        # filter model is not TreeSortable, and Gtk would emit criticals
-        # trying (and failing) to sort it on header clicks. Remember
-        # the sort column ourselves instead (keeping a reference to the
-        # column wrapper so identity lookups stay valid).
+        # Don't call set_sort_column_id(): the tree's model is a
+        # Gtk.TreeModelFilter (not TreeSortable) and Gtk emits criticals
+        # trying to sort it. Track the sort column ourselves instead,
+        # and enable clicking explicitly because real header clicks
+        # would otherwise never fire.
+        # FIXED sizing + fixed height mode (set after all columns are
+        # added) keeps refiltering ~2000 rows cheap.
         column._sort_col = sort_col
         self._column_sort_info.append((column, sort_col))
-        # set_sort_column_id() (not called here, see above) is what
-        # normally makes a header clickable; without it real clicks
-        # never emit "clicked" (programmatic emit() still works, which
-        # hid this bug from tests). Enable it explicitly.
         column.set_clickable(True)
         column.connect("clicked", self._on_column_clicked)
-        # FIXED sizing + fixed-height mode (enabled at the end of the
-        # page builders): rows are uniform single-line text, and this
-        # lets Gtk process refilter row insert/delete in O(1) instead
-        # of measuring/scrolling over ~2000 rows per search pause.
         column.set_sizing(Gtk.TreeViewColumnSizing.FIXED)
         column.set_expand(expand)
         column.set_resizable(True)
@@ -1534,9 +1430,8 @@ class AppListWindow(_WindowBase):
                 col.set_sort_order(order)
 
     def _on_column_clicked(self, column) -> None:
-        # The tree's model is a Gtk.TreeModelFilter (not TreeSortable),
-        # so sort the child ListStore ourselves; the filter preserves
-        # the child order, and the header indicator is set manually.
+        # Model is a TreeModelFilter: sort the child ListStore (the
+        # filter preserves child order) and set the indicator manually.
         for tree, store in ((self.apps_tree, self.apps_store),
                             (self.pkgs_tree, self.pkgs_store)):
             if column in tree.get_columns():
@@ -1627,20 +1522,12 @@ class AppListWindow(_WindowBase):
     # -- data -----------------------------------------------------------
 
     def reload(self, which: str = "both") -> None:
-        """(Re)collect in a worker thread, newest first, apply search.
+        """(Re)collect in a worker thread, then apply search.
 
-        ``which`` is "both", "apps" or "pkgs". Collection used to run
-        synchronously here (~0.5s of subprocesses/file I/O on the UI
-        thread, including before the window was even shown); it now
-        runs in a daemon thread and applies via GLib.idle_add, like
-        the uninstall progress dialog. The Packages tab is loaded
-        lazily on first visit (see _on_page_switched). A reload
-        requested while one is running is queued via _pending_which
-        and starts when the current one applies, so collectors never
-        run concurrently. No Python-side sort is needed afterwards:
-        _populate() fills stores whose sort column is already
-        Installed/Descending, so Gtk orders the rows (tie order
-        within an equal timestamp may differ from the CLI's).
+        ``which`` is "both", "apps" or "pkgs". Collection runs in a
+        daemon thread applied via GLib.idle_add; a reload requested
+        mid-load is queued so collectors never run concurrently. No
+        Python-side sort: the stores sort by Installed descending.
         """
         self._cancel_pending_search()
         self._query = self.search_entry.get_text().strip().lower()
@@ -1735,11 +1622,10 @@ class AppListWindow(_WindowBase):
                 f"to sort · ≤Installed = installed before records begin")
 
     def _populate(self, which: str = "both") -> None:
-        """(Re)load the given tab(s)' stores with every entry, then refilter.
+        """(Re)load the given tab(s)' stores, then refilter.
 
-        Row building happens only here (reload). Searching just
-        refilters these rows via the filter models, matching against
-        each row's pre-lowercased hidden search-key column.
+        Row building happens only here; searches just refilter via the
+        filter models using each row's hidden search-key column.
         """
         if which in ("both", "apps"):
             self.apps_store.clear()
@@ -1807,9 +1693,7 @@ class AppListWindow(_WindowBase):
     # -- filtering / buttons --------------------------------------------
 
     def _on_search_changed(self, entry: Gtk.SearchEntry) -> None:
-        # Debounce: coalesce a burst of keystrokes into a single
-        # refilter shortly after typing pauses, instead of refiltering
-        # on every character.
+        # Debounce bursts of keystrokes into one refilter after 150ms.
         self._cancel_pending_search()
         self._search_timeout_id = GLib.timeout_add(150, self._apply_search)
 
@@ -1822,8 +1706,7 @@ class AppListWindow(_WindowBase):
         self._search_timeout_id = 0
         self._query = self.search_entry.get_text().strip().lower()
         self._query_holder[0] = self._query
-        # Refilter only the visible tab; the other tab refilters when
-        # it becomes visible (see _on_page_switched).
+        # Refilter only the visible tab; the other refilters on switch.
         if self._current_page == 0:
             self.apps_filter.refilter()
         elif self._packages_loaded:
@@ -1832,9 +1715,8 @@ class AppListWindow(_WindowBase):
         return False  # one-shot timeout
 
     def _on_page_switched(self, _notebook, _page, page_num) -> None:
-        # NOTE: "switch-page" fires before get_current_page() reflects
-        # the new page, so pass the signal's page number explicitly --
-        # reading the notebook here would use the stale page.
+        # "switch-page" fires before get_current_page() updates, so use
+        # the signal's page number.
         if getattr(self, "launch_btn", None) is None:
             return  # layout still being built
         self._current_page = page_num
@@ -1854,9 +1736,7 @@ class AppListWindow(_WindowBase):
 
     @staticmethod
     def _selected_iter(tree: Gtk.TreeView):
-        """(model, iter) of the selection, or None -- without copying
-        the whole row (this runs inside _update_buttons, i.e. on
-        every selection change)."""
+        """(model, iter) of the selection without copying the row, or None."""
         model, tree_iter = tree.get_selection().get_selected()
         return (model, tree_iter) if tree_iter is not None else None
 
@@ -1879,8 +1759,8 @@ class AppListWindow(_WindowBase):
         entry = self._apps_by_key.get((app_id, path))
         if entry is not None:
             return entry
-        # Fallback (e.g. row not from the current collection): a bare
-        # entry without owner/scope data -- uninstall will refuse it.
+        # Row not from the current collection: bare entry without
+        # owner/scope data (uninstall will refuse it).
         return AppEntry(name=model.get_value(tree_iter, A_NAME),
                         app_id=app_id,
                         date=model.get_value(tree_iter, A_UPDATED),
@@ -1907,11 +1787,9 @@ class AppListWindow(_WindowBase):
     def _uninstall_context(self, on_apps: bool | None = None):
         """(entry, is_app, default_action, error) for the current selection.
 
-        ``default_action`` is built with default options purely to
-        validate support (and the Essential-package refusal) with the
-        real options applied later, after confirmation. Exactly one
-        of ``default_action``/``error`` is set when an entry is
-        selected; both are None when nothing is selected.
+        ``default_action`` validates support (and the Essential
+        refusal) with default options; both it and ``error`` are None
+        when nothing is selected.
         """
         if on_apps is None:
             on_apps = self.notebook.get_current_page() == 0
@@ -1936,10 +1814,8 @@ class AppListWindow(_WindowBase):
             not on_apps and self._selected_iter(self.pkgs_tree) is not None)
         if getattr(self, "uninstall_btn", None) is None:
             return
-        # Cheap eligibility only (see _uninstall_eligibility): no
-        # command building and no subprocess on this hot path. The
-        # full validation, Essential refusal included, happens when
-        # the uninstall dialog is actually opened (_uninstall_context).
+        # Cheap eligibility only (no commands or subprocesses); full
+        # validation happens when the uninstall dialog opens.
         entry = (self._selected_app() if on_apps
                  else self._selected_package())
         self.uninstall_btn.set_label(
@@ -1960,9 +1836,8 @@ class AppListWindow(_WindowBase):
         row = self._selected_row(self.apps_tree)
         if not row or not row[A_PATH]:
             return
-        # PyGObject raises TypeError (not a None return, and not
-        # necessarily GLib.Error) when the constructor returns NULL
-        # for a missing/invalid .desktop file.
+        # PyGObject raises TypeError when the constructor gets NULL for
+        # a missing/invalid .desktop file.
         try:
             info = Gio.DesktopAppInfo.new_from_filename(row[A_PATH])
         except (GLib.Error, TypeError):
@@ -1980,9 +1855,8 @@ class AppListWindow(_WindowBase):
         entry = self._selected_package()
         if entry is None:
             return
-        # NOTE: PyGObject's Gtk.Dialog buttons= takes flat pairs, not a
-        # list of tuples -- passing [("_Close", ...)] raises ValueError
-        # ("Must pass an even number of arguments") and no dialog opens.
+        # NOTE: Gtk.Dialog buttons= takes flat pairs, not a list of
+        # tuples (tuples raise ValueError and no dialog opens).
         dialog = Gtk.Dialog(title=f"{entry.name} — details", transient_for=self,
                             flags=0)
         dialog.add_button("_Close", Gtk.ResponseType.CLOSE)
@@ -1990,9 +1864,8 @@ class AppListWindow(_WindowBase):
         text = Gtk.TextView()
         text.set_editable(False)
         text.set_monospace(True)
-        # Fetch details off-thread: package_details() is a subprocess
-        # (30s timeout) and used to block before the dialog appeared.
-        # The result is applied only if the dialog is still open.
+        # Fetch details off-thread (30s-timeout subprocess); apply the
+        # result only if the dialog is still open.
         text.get_buffer().set_text("Loading details…")
         scrolled = Gtk.ScrolledWindow()
         scrolled.add(text)
@@ -2025,8 +1898,8 @@ class AppListWindow(_WindowBase):
         builder = build_app_uninstall_action if is_app \
             else build_package_uninstall_action
         if action.engine == "apt":
-            # Fresh simulation for this dialog; the cache then makes
-            # option toggles within it instant (see apt_removal_preview).
+            # Fresh cache per dialog; option toggles within it then
+            # reuse cached previews.
             _clear_apt_preview_cache()
 
         dialog = Gtk.Dialog(title=f"Uninstall {action.title}?",
@@ -2054,9 +1927,7 @@ class AppListWindow(_WindowBase):
         content.pack_start(summary, False, False, 0)
 
         if action.warning:
-            # Prominent standalone warning (not buried in the summary
-            # text above), placed before the options so it is read
-            # before any choice is made.
+            # Prominent standalone warning, shown before the options.
             override_warning = Gtk.Label()
             override_warning.set_markup(
                 "<b>Warning: "
@@ -2119,13 +1990,9 @@ class AppListWindow(_WindowBase):
             consequence_label.set_xalign(0.0)
             content.pack_start(consequence_label, False, False, 0)
 
-        # apt previews are expensive (apt-get -s runs the full solver),
-        # so they must never run synchronously in a toggled handler:
-        # radio groups fire toggled twice per click, which used to
-        # freeze the dialog for seconds (10s+ for large packages).
-        # Instead: cache hits apply instantly, misses show "Running…"
-        # and compute in a worker thread after a short debounce that
-        # coalesces bursts of toggles into a single simulation.
+        # apt simulations are expensive and radio toggles fire twice per
+        # click: cache hits apply instantly, misses run in a worker after
+        # a short debounce. Never run apt-get -s synchronously here.
         preview_job = {"id": 0, "source": 0}
 
         def _cancel_preview_job() -> None:
@@ -2387,10 +2254,8 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    # No arguments: open the GUI. Any argument: command-line mode.
-    # Restore the default SIGPIPE disposition so piping the CLI to
-    # e.g. `head` kills it silently (standard Unix filter behaviour)
-    # instead of raising BrokenPipeError with a traceback.
+    # Any argument selects CLI mode; no arguments opens the GUI. Restore
+    # SIGPIPE so piping to e.g. `head` exits silently like other filters.
     try:
         signal.signal(signal.SIGPIPE, signal.SIG_DFL)
     except (AttributeError, ValueError, OSError):
